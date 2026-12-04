@@ -224,3 +224,109 @@ def test_llm_injection_and_temp_flag(tmp_path: Path) -> None:
             await store.close()
 
     asyncio.run(run())
+
+
+def test_page_api_with_real_plugin_request(tmp_path: Path) -> None:
+    import json
+
+    from starlette.datastructures import Headers, QueryParams
+
+    from astrbot.api.web import PluginRequest, bind_request_context
+    from astrbot_plugin_qq_official_plus.core.official_client import OfficialAPIClient
+    from astrbot_plugin_qq_official_plus.core.page_api import QQOfficialPlusPageAPI
+    from astrbot_plugin_qq_official_plus.core.public_api import QQOfficialPlusPublicAPI
+    from astrbot_plugin_qq_official_plus.core.web_qun import WebQunManager
+
+    class FakeStarletteRequest:
+        def __init__(
+            self,
+            method: str = "GET",
+            query: dict[str, str] | None = None,
+            body_json: dict[str, Any] | None = None,
+        ) -> None:
+            self.method = method
+            self.url = SimpleNamespace(path="/api/plug/test")
+            self.headers = Headers({})
+            self.cookies: dict[str, str] = {}
+            self.client = SimpleNamespace(host="127.0.0.1")
+            self.query_params = QueryParams(query or {})
+            self._body_json = body_json
+
+        async def json(self) -> Any:
+            return self._body_json
+
+    async def run() -> None:
+        store = MappingStore(tmp_path / "page.db")
+        await store.initialize()
+        settings = load_settings({})
+        fake_adapter = SimpleNamespace(
+            appid="102796956",
+            meta=lambda: SimpleNamespace(name="qq_official", id="qq_main"),
+        )
+        fake_ctx = SimpleNamespace(
+            platform_manager=SimpleNamespace(get_insts=lambda: [fake_adapter])
+        )
+        resolver = OfficialBotResolver(fake_ctx, store)
+        web_qun = WebQunManager(settings)
+        plugin = SimpleNamespace(
+            plugin_version="0.1.0",
+            settings=settings,
+            store=store,
+            resolver=resolver,
+            official_client=OfficialAPIClient(resolver, settings),
+            web_qun=web_qun,
+        )
+        plugin.public_api = QQOfficialPlusPublicAPI(plugin)
+        api = QQOfficialPlusPageAPI(plugin)
+
+        try:
+            with bind_request_context(PluginRequest(FakeStarletteRequest("GET"))):
+                resp = await api.page_state()
+                assert resp.status_code == 200
+                state = json.loads(resp.body)
+                assert state["default_appid"] == "102796956"
+
+            with bind_request_context(
+                PluginRequest(
+                    FakeStarletteRequest(
+                        "GET", {"appid": "102796956", "status": "all", "page": "1"}
+                    )
+                )
+            ):
+                resp = await api.page_mappings()
+                assert resp.status_code == 200
+                assert json.loads(resp.body)["total"] == 0
+
+            # Missing appid must cleanly return 400 via error_response(..., status_code=400).
+            with bind_request_context(PluginRequest(FakeStarletteRequest("GET"))):
+                resp = await api.page_mappings()
+                assert resp.status_code == 400
+
+            with bind_request_context(
+                PluginRequest(
+                    FakeStarletteRequest(
+                        "POST",
+                        body_json={
+                            "appid": "102796956",
+                            "openid": "OID_TEST",
+                            "qq": "1655889660",
+                        },
+                    )
+                )
+            ):
+                resp = await api.page_mapping_upsert()
+                assert resp.status_code == 200
+                assert json.loads(resp.body)["item"]["qq"] == "1655889660"
+
+            with bind_request_context(
+                PluginRequest(FakeStarletteRequest("GET", {"appid": "102796956"}))
+            ):
+                resp = await api.page_groups()
+                assert resp.status_code == 200
+                resp2 = await api.page_bot_overview()
+                assert resp2.status_code == 200
+        finally:
+            await web_qun.close()
+            await store.close()
+
+    asyncio.run(run())

@@ -106,7 +106,7 @@ READONLY_DIAGNOSTIC_PROBES: list[dict[str, Any]] = [
 
 
 async def _read_json_body() -> dict[str, Any]:
-    data = await request.get_json(silent=True)
+    data = await request.json(default={})
     return data if isinstance(data, dict) else {}
 
 
@@ -349,10 +349,10 @@ class QQOfficialPlusPageAPI:
         )
 
     async def page_bot_overview(self):
-        appid = str(request.args.get("appid", "")).strip()
+        appid = str(request.query.get("appid", "")).strip()
         if not appid:
-            return error_response("缺少 appid 参数", status=400)
-        refresh = str(request.args.get("refresh", "")).strip() in {"1", "true", "yes"}
+            return error_response("缺少 appid 参数", status_code=400)
+        refresh = str(request.query.get("refresh", "")).strip() in {"1", "true", "yes"}
         bot = await self.plugin.store.get_bot(appid)
         live = self.plugin.resolver.find_adapter(appid)
         stats = await self.plugin.store.get_stats(appid)
@@ -392,23 +392,23 @@ class QQOfficialPlusPageAPI:
         body = await _read_json_body()
         appid = str(body.get("appid") or "").strip()
         if not appid:
-            return error_response("缺少 appid 参数", status=400)
+            return error_response("缺少 appid 参数", status_code=400)
         bot_qq = str(body.get("bot_qq") or "").strip()
         if bot_qq and not bot_qq.isdigit():
-            return error_response("Bot QQ 号必须为纯数字", status=400)
+            return error_response("Bot QQ 号必须为纯数字", status_code=400)
         updated = await self.plugin.store.upsert_bot(appid, bot_qq=bot_qq)
         return json_response({"bot": updated.to_dict()})
 
     # ------------------------------------------------------------ Mappings
 
     async def page_mappings(self):
-        appid = str(request.args.get("appid", "")).strip()
+        appid = str(request.query.get("appid", "")).strip()
         if not appid:
-            return error_response("缺少 appid 参数", status=400)
-        status = str(request.args.get("status", "all")).strip() or "all"
-        keyword = str(request.args.get("keyword", "")).strip()
-        page = _parse_int(request.args.get("page", 1), 1)
-        page_size = _parse_int(request.args.get("page_size", 20), 20)
+            return error_response("缺少 appid 参数", status_code=400)
+        status = str(request.query.get("status", "all")).strip() or "all"
+        keyword = str(request.query.get("keyword", "")).strip()
+        page = _parse_int(request.query.get("page", 1), 1)
+        page_size = _parse_int(request.query.get("page_size", 20), 20)
         items, total = await self.plugin.store.list_user_mappings(
             appid,
             status=status,
@@ -433,7 +433,9 @@ class QQOfficialPlusPageAPI:
         openid = str(body.get("openid") or "").strip()
         qq = str(body.get("qq") or "").strip()
         if not appid or not openid or not qq.isdigit():
-            return error_response("appid、openid 和纯数字 qq 均为必填项", status=400)
+            return error_response(
+                "appid、openid 和纯数字 qq 均为必填项", status_code=400
+            )
         status = "candidate" if body.get("status") == "candidate" else "confirmed"
         record, _ = await self.plugin.store.upsert_user_mapping(
             appid,
@@ -458,17 +460,17 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         openid = str(body.get("openid") or "").strip()
         if not appid or not openid:
-            return error_response("缺少 appid 或 openid", status=400)
+            return error_response("缺少 appid 或 openid", status_code=400)
         record = await self.plugin.store.confirm_mapping(appid, openid)
         if record is None:
-            return error_response("未找到对应的映射记录", status=404)
+            return error_response("未找到对应的映射记录", status_code=404)
         return json_response({"item": record.to_dict()})
 
     async def page_mapping_confirm_high(self):
         body = await _read_json_body()
         appid = str(body.get("appid") or "").strip()
         if not appid:
-            return error_response("缺少 appid", status=400)
+            return error_response("缺少 appid", status_code=400)
         min_conf = float(body.get("min_confidence", 0.9))
         confirmed_count = await self.plugin.store.confirm_high_confidence_candidates(
             appid, min_confidence=min_conf
@@ -480,7 +482,7 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         openid = str(body.get("openid") or "").strip()
         if not appid or not openid:
-            return error_response("缺少 appid 或 openid", status=400)
+            return error_response("缺少 appid 或 openid", status_code=400)
         deleted = await self.plugin.store.delete_user_mapping(appid, openid)
         return json_response({"deleted": deleted})
 
@@ -490,7 +492,7 @@ class QQOfficialPlusPageAPI:
         items = body.get("items")
         overwrite_confirmed = bool(body.get("overwrite_confirmed", False))
         if not appid or not isinstance(items, list):
-            return error_response("缺少 appid 或 items 列表", status=400)
+            return error_response("缺少 appid 或 items 列表", status_code=400)
         imported = 0
         skipped = 0
         for row in items:
@@ -524,9 +526,9 @@ class QQOfficialPlusPageAPI:
         return json_response({"imported": imported, "skipped": skipped})
 
     async def page_mapping_export(self):
-        appid = str(request.args.get("appid", "")).strip()
+        appid = str(request.query.get("appid", "")).strip()
         if not appid:
-            return error_response("缺少 appid 参数", status=400)
+            return error_response("缺少 appid 参数", status_code=400)
         items = await self.plugin.store.export_user_mappings(appid)
         return json_response(
             {
@@ -539,9 +541,9 @@ class QQOfficialPlusPageAPI:
     # ---------------------------------------------------- Groups & Matching
 
     async def page_groups(self):
-        appid = str(request.args.get("appid", "")).strip()
+        appid = str(request.query.get("appid", "")).strip()
         if not appid:
-            return error_response("缺少 appid 参数", status=400)
+            return error_response("缺少 appid 参数", status_code=400)
         groups = await self.plugin.store.list_groups(appid)
         snapshots = await self.plugin.store.list_web_snapshot_summaries()
         snap_by_qq = {item["group_qq"]: item for item in snapshots}
@@ -577,9 +579,9 @@ class QQOfficialPlusPageAPI:
         group_qq = str(body.get("group_qq") or "").strip()
         group_name = str(body.get("group_name") or "").strip()
         if not appid or not group_openid:
-            return error_response("appid 和 group_openid 为必填项", status=400)
+            return error_response("appid 和 group_openid 为必填项", status_code=400)
         if group_qq and not group_qq.isdigit():
-            return error_response("真实群号必须为纯数字", status=400)
+            return error_response("真实群号必须为纯数字", status_code=400)
         record = await self.plugin.store.upsert_group(
             appid,
             group_openid,
@@ -594,7 +596,7 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         group_openid = str(body.get("group_openid") or "").strip()
         if not appid or not group_openid:
-            return error_response("缺少 appid 或 group_openid", status=400)
+            return error_response("缺少 appid 或 group_openid", status_code=400)
         deleted = await self.plugin.store.delete_group(appid, group_openid)
         return json_response({"deleted": deleted})
 
@@ -604,7 +606,7 @@ class QQOfficialPlusPageAPI:
         group_openid = str(body.get("group_openid") or "").strip()
         fetch_members = bool(body.get("fetch_members", True))
         if not appid or not group_openid:
-            return error_response("缺少 appid 或 group_openid", status=400)
+            return error_response("缺少 appid 或 group_openid", status_code=400)
 
         info_res = await self.plugin.official_client.get_group_info(appid, group_openid)
         state_res = await self.plugin.official_client.get_group_bot_state(
@@ -693,7 +695,7 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         refresh_official = bool(body.get("refresh_official", False))
         if not appid:
-            return error_response("缺少 appid", status=400)
+            return error_response("缺少 appid", status_code=400)
 
         bot = await self.plugin.store.get_bot(appid)
         groups = await self.plugin.store.list_groups(appid)
@@ -776,7 +778,7 @@ class QQOfficialPlusPageAPI:
         pairings = body.get("pairings")
         bot_qq = str(body.get("bot_qq") or "").strip()
         if not appid or not isinstance(pairings, list):
-            return error_response("缺少 appid 或 pairings 列表", status=400)
+            return error_response("缺少 appid 或 pairings 列表", status_code=400)
         if bot_qq and bot_qq.isdigit():
             await self.plugin.store.upsert_bot(appid, bot_qq=bot_qq)
         applied = 0
@@ -804,14 +806,14 @@ class QQOfficialPlusPageAPI:
         group_openid = str(body.get("group_openid") or "").strip()
         group_qq = str(body.get("group_qq") or "").strip()
         if not appid or not group_openid:
-            return error_response("缺少 appid 或 group_openid", status=400)
+            return error_response("缺少 appid 或 group_openid", status_code=400)
         if not group_qq:
             group_qq = (
                 await self.plugin.store.resolve_group_qq(appid, group_openid)
             ) or ""
         if not group_qq:
             return error_response(
-                "该群尚未配对真实 QQ 群号，请先配对群号。", status=400
+                "该群尚未配对真实 QQ 群号，请先配对群号。", status_code=400
             )
 
         observed = await self.plugin.store.list_observed_members(appid, group_openid)
@@ -833,7 +835,7 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         items = body.get("items")
         if not appid or not isinstance(items, list):
-            return error_response("缺少 appid 或 items 列表", status=400)
+            return error_response("缺少 appid 或 items 列表", status_code=400)
         written = 0
         skipped = 0
         for row in items:
@@ -870,12 +872,12 @@ class QQOfficialPlusPageAPI:
             qr = await self.plugin.web_qun.create_qr_session()
             return json_response(qr)
         except WebQunError as exc:
-            return error_response(str(exc), status=502)
+            return error_response(str(exc), status_code=502)
 
     async def page_web_qr_poll(self):
-        session_id = str(request.args.get("session_id", "")).strip()
+        session_id = str(request.query.get("session_id", "")).strip()
         if not session_id:
-            return error_response("缺少 session_id", status=400)
+            return error_response("缺少 session_id", status_code=400)
         result = await self.plugin.web_qun.poll_qr_session(session_id)
         return json_response(result)
 
@@ -884,7 +886,7 @@ class QQOfficialPlusPageAPI:
         return json_response({"web_session": self.plugin.web_qun.get_session_status()})
 
     async def page_web_groups(self):
-        refresh = str(request.args.get("refresh", "1")).strip() not in {
+        refresh = str(request.query.get("refresh", "1")).strip() not in {
             "0",
             "false",
             "no",
@@ -905,9 +907,9 @@ class QQOfficialPlusPageAPI:
                 }
             )
         except WebQunAuthExpiredError as exc:
-            return error_response(str(exc), status=401)
+            return error_response(str(exc), status_code=401)
         except WebQunError as exc:
-            return error_response(str(exc), status=502)
+            return error_response(str(exc), status_code=502)
 
     async def page_web_sync_members(self):
         body = await _read_json_body()
@@ -917,7 +919,7 @@ class QQOfficialPlusPageAPI:
             raw_groups = [single] if single else []
         group_qqs = [str(g).strip() for g in raw_groups if str(g).strip().isdigit()]
         if not group_qqs:
-            return error_response("请提供至少一个有效的纯数字群号", status=400)
+            return error_response("请提供至少一个有效的纯数字群号", status_code=400)
 
         results: list[dict[str, Any]] = []
         for gc in group_qqs[:30]:
@@ -936,7 +938,7 @@ class QQOfficialPlusPageAPI:
                     }
                 )
             except WebQunAuthExpiredError as exc:
-                return error_response(str(exc), status=401)
+                return error_response(str(exc), status_code=401)
             except WebQunError as exc:
                 results.append(
                     {
@@ -955,9 +957,9 @@ class QQOfficialPlusPageAPI:
     # ------------------------------------------------------- Menu & Panels
 
     async def page_menu_get(self):
-        appid = str(request.args.get("appid", "")).strip()
+        appid = str(request.query.get("appid", "")).strip()
         if not appid:
-            return error_response("缺少 appid", status=400)
+            return error_response("缺少 appid", status_code=400)
         res = await self.plugin.official_client.get_menu(appid)
         return json_response(res.to_dict())
 
@@ -966,17 +968,17 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         menu = body.get("menu")
         if not appid or not isinstance(menu, dict):
-            return error_response("缺少 appid 或合法的 menu JSON 对象", status=400)
+            return error_response("缺少 appid 或合法的 menu JSON 对象", status_code=400)
         res = await self.plugin.official_client.put_menu(appid, menu)
         return json_response(res.to_dict())
 
     async def page_panels_list(self):
-        appid = str(request.args.get("appid", "")).strip()
-        scope = str(request.args.get("scope", "group")).strip() or "group"
-        cursor = str(request.args.get("cursor", "")).strip()
-        limit = _parse_int(request.args.get("limit", 20), 20)
+        appid = str(request.query.get("appid", "")).strip()
+        scope = str(request.query.get("scope", "group")).strip() or "group"
+        cursor = str(request.query.get("cursor", "")).strip()
+        limit = _parse_int(request.query.get("limit", 20), 20)
         if not appid:
-            return error_response("缺少 appid", status=400)
+            return error_response("缺少 appid", status_code=400)
         res = await self.plugin.official_client.list_panels(
             appid, scope=scope, cursor=cursor, limit=limit
         )
@@ -987,7 +989,7 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         payload = body.get("payload")
         if not appid or not isinstance(payload, dict):
-            return error_response("缺少 appid 或 payload", status=400)
+            return error_response("缺少 appid 或 payload", status_code=400)
         res = await self.plugin.official_client.create_panel(appid, payload)
         return json_response(res.to_dict())
 
@@ -997,7 +999,7 @@ class QQOfficialPlusPageAPI:
         panel_id = str(body.get("panel_id") or "").strip()
         panel = body.get("panel")
         if not appid or not panel_id or not isinstance(panel, dict):
-            return error_response("缺少 appid、panel_id 或 panel", status=400)
+            return error_response("缺少 appid、panel_id 或 panel", status_code=400)
         res = await self.plugin.official_client.update_panel(appid, panel_id, panel)
         return json_response(res.to_dict())
 
@@ -1006,7 +1008,7 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         panel_id = str(body.get("panel_id") or "").strip()
         if not appid or not panel_id:
-            return error_response("缺少 appid 或 panel_id", status=400)
+            return error_response("缺少 appid 或 panel_id", status_code=400)
         res = await self.plugin.official_client.delete_panel(appid, panel_id)
         return json_response(res.to_dict())
 
@@ -1017,7 +1019,7 @@ class QQOfficialPlusPageAPI:
         op = str(body.get("op") or "").strip()
         if not appid or not panel_id or op not in {"add", "del"}:
             return error_response(
-                "参数错误：需要 appid、panel_id 及 op(add/del)", status=400
+                "参数错误：需要 appid、panel_id 及 op(add/del)", status_code=400
             )
         user_openids = body.get("user_openids")
         group_openids = body.get("group_openids")
@@ -1041,7 +1043,7 @@ class QQOfficialPlusPageAPI:
         group_openid = str(body.get("group_openid") or "").strip()
         probe_ids = body.get("probe_ids")
         if not appid:
-            return error_response("缺少 appid", status=400)
+            return error_response("缺少 appid", status_code=400)
 
         selected = (
             [p for p in READONLY_DIAGNOSTIC_PROBES if p["id"] in set(probe_ids)]
