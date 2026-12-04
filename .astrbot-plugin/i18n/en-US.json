@@ -1,0 +1,12 @@
+{
+  "metadata": {
+    "display_name": "QQ Official Plus",
+    "short_desc": "QQ Official Bot API v2 & Identity Mapping Console",
+    "desc": "QQ Official Bot API v2 client wrapper, multi-bot OpenID-to-QQ identity mapping, web QR sync, and dashboard."
+  },
+  "pages": {
+    "dashboard": {
+      "title": "QQ Official Plus"
+    }
+  }
+}

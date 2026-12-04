@@ -10,14 +10,14 @@
         <div class="kpi-card__value">{{ stats.candidate_mappings }}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-card__label">已登记 / 已配对群</div>
+        <div class="kpi-card__label">已观察未映射</div>
+        <div class="kpi-card__value">{{ stats.unmapped_observed }}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-card__label">已配对 / 已登记群</div>
         <div class="kpi-card__value">
           {{ stats.paired_groups }} / {{ stats.total_groups }}
         </div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-card__label">已缓存网页群快照</div>
-        <div class="kpi-card__value">{{ stats.web_synced_groups }}</div>
       </div>
     </div>
 
@@ -25,7 +25,12 @@
       <div>
         <h2 class="section-title">身份映射表</h2>
         <div class="section-subtitle">
-          共 {{ total }} 条记录 · 第 {{ page }} / {{ totalPages }} 页（按 AppID 隔离）
+          <template v-if="filters.status === 'observed'">
+            共 {{ observedItems.length }} 位发过消息或被 @ 但尚未映射的用户
+          </template>
+          <template v-else>
+            共 {{ total }} 条记录 · 第 {{ page }} / {{ totalPages }} 页（按 AppID 隔离）
+          </template>
         </div>
       </div>
 
@@ -40,11 +45,39 @@
             @click="selectStatus(opt.value)"
           >
             {{ opt.title }}
+            <span
+              v-if="opt.value === 'observed' && stats.unmapped_observed > 0"
+              class="chip-badge"
+            >
+              {{ stats.unmapped_observed }}
+            </span>
           </button>
         </div>
 
         <button
-          v-if="stats.candidate_mappings > 0"
+          v-if="filters.status === 'observed' && observedItems.length > 0"
+          type="button"
+          class="action-btn action-btn--primary"
+          :disabled="busy"
+          @click="avatarMatchObserved(null)"
+        >
+          <v-icon icon="$autofix" size="16" :class="{ 'spin-icon': busy }" />
+          <span>头像比对自动匹配</span>
+        </button>
+
+        <button
+          v-if="filters.status === 'observed' && observedItems.length > 0"
+          type="button"
+          class="action-btn"
+          :disabled="busy"
+          @click="enrichObserved(null)"
+        >
+          <v-icon icon="$sync" size="16" :class="{ 'spin-icon': busy }" />
+          <span>批量查 /v2/users/info</span>
+        </button>
+
+        <button
+          v-if="filters.status !== 'observed' && stats.candidate_mappings > 0"
           type="button"
           class="action-btn"
           :disabled="busy"
@@ -93,18 +126,105 @@
         <button type="button" class="action-btn" @click="search">搜索</button>
       </div>
 
-      <div v-if="loading && !items.length" class="loading-wrap">
+      <div v-if="loading && !items.length && !observedItems.length" class="loading-wrap">
         <v-progress-circular indeterminate color="primary" />
       </div>
 
+      <!-- Observed Unmapped Users Table -->
+      <div v-else-if="filters.status === 'observed'" class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>头像 / 昵称</th>
+              <th>OpenID</th>
+              <th>群名片</th>
+              <th>所在群</th>
+              <th>最近发言</th>
+              <th class="text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!observedItems.length">
+              <td colspan="6" class="empty-cell">
+                暂无未映射的观察用户（群内或私聊发过消息的成员会自动出现在这里）
+              </td>
+            </tr>
+            <tr v-for="obs in observedItems" :key="obs.openid">
+              <td>
+                <div class="user-cell">
+                  <img
+                    :src="obs.avatar || officialAvatarUrl(obs.openid)"
+                    alt=""
+                    class="mini-avatar"
+                  />
+                  <span>{{ obs.username || "—" }}</span>
+                </div>
+              </td>
+              <td>
+                <div class="id-cell">
+                  <span class="mono" :title="obs.openid">{{ shortId(obs.openid) }}</span>
+                  <button
+                    type="button"
+                    class="icon-mini"
+                    title="复制完整 OpenID"
+                    @click="copyText(obs.openid)"
+                  >
+                    <v-icon icon="$copy" size="14" />
+                  </button>
+                </div>
+              </td>
+              <td>{{ obs.member_nickname || "—" }}</td>
+              <td>
+                <div v-if="obs.group_openid">
+                  <div>{{ obs.group_name || shortId(obs.group_openid) }}</div>
+                  <div v-if="obs.group_qq" class="mono cell-sub">群号: {{ obs.group_qq }}</div>
+                </div>
+                <span v-else class="cell-sub">私聊 (C2C)</span>
+              </td>
+              <td class="mono cell-sub">{{ formatTime(obs.last_seen_at) }}</td>
+              <td class="text-right">
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    :disabled="busy"
+                    @click="avatarMatchObserved(obs)"
+                  >
+                    <v-icon icon="$autofix" size="14" />
+                    <span>头像匹配</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    :disabled="busy"
+                    @click="enrichObserved(obs)"
+                  >
+                    <v-icon icon="$sync" size="14" />
+                    <span>查资料</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm action-btn--primary"
+                    @click="bindFromObserved(obs)"
+                  >
+                    <v-icon icon="$plus" size="14" />
+                    <span>绑定 QQ</span>
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Mapped Users Table -->
       <div v-else class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
+              <th>用户 / QQ 号</th>
               <th>OpenID</th>
-              <th>QQ 号</th>
               <th>状态</th>
-              <th>昵称 / 群名片</th>
               <th>来源 / 置信度</th>
               <th>备注</th>
               <th>更新时间</th>
@@ -113,11 +233,51 @@
           </thead>
           <tbody>
             <tr v-if="!items.length">
-              <td colspan="8" class="empty-cell">
-                {{ loading ? "加载中…" : "暂无映射记录，可点击右上角「手动新增」或在「群配对与同步」中导入" }}
+              <td colspan="7" class="empty-cell">
+                {{
+                  loading
+                    ? "加载中…"
+                    : stats.unmapped_observed > 0
+                      ? `暂无已写入映射，当前有 ${stats.unmapped_observed} 位已观察发言用户，可切换到「已观察未映射」使用头像比对匹配，或先到「群配对与同步」抓取网页成员快照`
+                      : "暂无映射记录，可点击右上角「手动新增」或在「群配对与同步」中导入"
+                }}
               </td>
             </tr>
             <tr v-for="row in items" :key="row.openid">
+              <td>
+                <div class="user-cell">
+                  <v-tooltip location="right" content-class="qop-avatar-tooltip">
+                    <template #activator="{ props: tipProps }">
+                      <img
+                        v-bind="tipProps"
+                        :src="qqAvatarUrl(row.qq)"
+                        alt=""
+                        class="user-avatar"
+                      />
+                    </template>
+                    <div class="avatar-compare-card">
+                      <div class="avatar-compare-card__side">
+                        <img :src="officialAvatarUrl(row.openid)" alt="" class="compare-avatar" />
+                        <span>官机头像</span>
+                      </div>
+                      <v-icon icon="$swap" size="16" class="compare-connector" />
+                      <div class="avatar-compare-card__side">
+                        <img :src="qqAvatarUrl(row.qq)" alt="" class="compare-avatar" />
+                        <span>QQ 头像</span>
+                      </div>
+                    </div>
+                  </v-tooltip>
+                  <div>
+                    <div class="d-flex align-center ga-2">
+                      <span class="mono font-weight-medium">{{ row.qq }}</span>
+                      <span v-if="row.nickname" class="cell-sub">{{ row.nickname }}</span>
+                    </div>
+                    <div v-if="row.group_card" class="cell-sub">
+                      名片: {{ row.group_card }}
+                    </div>
+                  </div>
+                </div>
+              </td>
               <td>
                 <div class="id-cell">
                   <span class="mono" :title="row.openid">{{ shortId(row.openid) }}</span>
@@ -131,7 +291,6 @@
                   </button>
                 </div>
               </td>
-              <td class="mono font-weight-medium">{{ row.qq }}</td>
               <td>
                 <span
                   class="status-pill"
@@ -139,12 +298,6 @@
                 >
                   {{ row.status === "confirmed" ? "已确认" : "待确认" }}
                 </span>
-              </td>
-              <td>
-                <div>{{ row.nickname || "—" }}</div>
-                <div v-if="row.group_card" class="cell-sub">
-                  名片: {{ row.group_card }}
-                </div>
               </td>
               <td>
                 <div>{{ sourceLabel(row.source) }}</div>
@@ -185,7 +338,7 @@
         </table>
       </div>
 
-      <div v-if="totalPages > 1" class="pager-bar">
+      <div v-if="filters.status !== 'observed' && totalPages > 1" class="pager-bar">
         <button
           type="button"
           class="action-btn action-btn--sm"
@@ -213,6 +366,35 @@
           {{ editDialog.isNew ? "新增身份映射" : "编辑身份映射" }}
         </v-card-title>
         <v-card-text class="pt-4">
+          <div
+            v-if="editDialog.form.openid.trim() && /^\d{5,15}$/.test(editDialog.form.qq.trim())"
+            class="dialog-avatar-verify mb-4"
+          >
+            <div class="dialog-avatar-verify__side">
+              <img
+                :src="officialAvatarUrl(editDialog.form.openid.trim())"
+                alt=""
+                class="compare-avatar"
+              />
+              <div>
+                <div class="dialog-avatar-verify__label">官机 OpenID 头像</div>
+                <div class="mono cell-sub">{{ shortId(editDialog.form.openid.trim()) }}</div>
+              </div>
+            </div>
+            <v-icon icon="$swap" size="18" class="compare-connector" />
+            <div class="dialog-avatar-verify__side">
+              <img
+                :src="qqAvatarUrl(editDialog.form.qq.trim())"
+                alt=""
+                class="compare-avatar"
+              />
+              <div>
+                <div class="dialog-avatar-verify__label">真实 QQ 头像</div>
+                <div class="mono cell-sub">{{ editDialog.form.qq.trim() }}</div>
+              </div>
+            </div>
+          </div>
+
           <v-text-field
             v-model="editDialog.form.openid"
             label="用户 OpenID"
@@ -317,12 +499,14 @@ const emit = defineEmits(["toast"]);
 const loading = ref(false);
 const busy = ref(false);
 const items = ref([]);
+const observedItems = ref([]);
 const total = ref(0);
 const page = ref(1);
 const pageSize = 20;
 const stats = reactive({
   confirmed_mappings: 0,
   candidate_mappings: 0,
+  unmapped_observed: 0,
   total_groups: 0,
   paired_groups: 0,
   web_synced_groups: 0,
@@ -333,6 +517,7 @@ const statusOptions = [
   { title: "全部", value: "all" },
   { title: "已确认", value: "confirmed" },
   { title: "待确认", value: "candidate" },
+  { title: "已观察未映射", value: "observed" },
 ];
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)));
@@ -361,11 +546,22 @@ function shortId(value) {
   return s.length > 16 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s;
 }
 
+function officialAvatarUrl(openid) {
+  return `https://q.qlogo.cn/qqapp/${props.appid}/${openid}/100`;
+}
+
+function qqAvatarUrl(qq) {
+  return `https://q1.qlogo.cn/g?b=qq&nk=${qq}&s=100`;
+}
+
 function sourceLabel(src) {
   const map = {
     manual: "手动录入",
     official_members_sync: "官机对表",
+    avatar_match: "头像比对匹配",
+    speak_time_match: "发言时间匹配",
     event_match: "事件匹配",
+    event_auto_match: "发言自动匹配",
     import: "批量导入",
     plugin: "插件写入",
   };
@@ -384,18 +580,27 @@ async function copyText(text) {
 async function load() {
   loading.value = true;
   try {
-    const res = await apiGet("page/mappings", {
-      appid: props.appid,
-      status: filters.status,
-      keyword: filters.keyword,
-      page: page.value,
-      page_size: pageSize,
-    });
-    items.value = res.items || [];
-    total.value = res.total || 0;
-    Object.assign(stats, res.stats || {});
+    if (filters.status === "observed") {
+      const res = await apiGet("page/observed", {
+        appid: props.appid,
+        keyword: filters.keyword,
+      });
+      observedItems.value = res.items || [];
+      Object.assign(stats, res.stats || {});
+    } else {
+      const res = await apiGet("page/mappings", {
+        appid: props.appid,
+        status: filters.status,
+        keyword: filters.keyword,
+        page: page.value,
+        page_size: pageSize,
+      });
+      items.value = res.items || [];
+      total.value = res.total || 0;
+      Object.assign(stats, res.stats || {});
+    }
   } catch (error) {
-    emit("toast", error?.message || "加载映射失败", "error");
+    emit("toast", error?.message || "加载数据失败", "error");
   } finally {
     loading.value = false;
   }
@@ -442,6 +647,75 @@ function openEditDialog(row) {
   editDialog.open = true;
 }
 
+function bindFromObserved(obs) {
+  editDialog.isNew = true;
+  editDialog.form = {
+    openid: obs.openid,
+    qq: "",
+    status: "confirmed",
+    nickname: obs.username || "",
+    group_card: obs.member_nickname || "",
+    remark: obs.group_name ? `来自群 ${obs.group_name}` : "",
+  };
+  editDialog.open = true;
+}
+
+async function avatarMatchObserved(obs) {
+  busy.value = true;
+  try {
+    const payload = { appid: props.appid, force_refresh: Boolean(obs) };
+    if (obs) {
+      payload.openids = [obs.openid];
+    }
+    const res = await apiPost("page/observed/avatar-match", payload);
+    const matched = res.matched || 0;
+    const conflicts = res.conflicts || 0;
+    const tip = conflicts ? `，冲突 ${conflicts} 人需人工核对` : "";
+    emit(
+      "toast",
+      matched
+        ? `头像比对完成：已匹配 ${matched} 条候选映射${tip}`
+        : `已核对 ${res.checked || 0} 人，暂无新增唯一命中（请先确保已抓取网页群成员快照）${tip}`,
+      matched ? "success" : "warning",
+    );
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "头像比对匹配失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function enrichObserved(obs) {
+  busy.value = true;
+  try {
+    const payload = { appid: props.appid, force: true };
+    if (obs) {
+      payload.openids = [obs.openid];
+      if (obs.group_openid) {
+        payload.group_openid = obs.group_openid;
+      }
+    }
+    const res = await apiPost("page/observed/enrich", payload);
+    const parts = [`成功 ${res.enriched || 0}`];
+    if (res.no_friend) {
+      parts.push(`无好友关系(40184001) ${res.no_friend}`);
+    }
+    if (res.failed) {
+      parts.push(`失败 ${res.failed}`);
+    }
+    if (res.auto_matched) {
+      parts.push(`自动匹配候选 ${res.auto_matched}`);
+    }
+    emit("toast", `用户资料查询完成：${parts.join("，")}`, res.enriched ? "success" : "warning");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "查询用户资料失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function saveEdit() {
   busy.value = true;
   try {
@@ -480,9 +754,13 @@ async function confirmHighConfidence() {
   try {
     const res = await apiPost("page/mappings/confirm-high", {
       appid: props.appid,
-      min_confidence: 0.9,
     });
-    emit("toast", `已批量确认 ${res.confirmed_count || 0} 条高置信候选`, "success");
+    const pct = Math.round((res.threshold ?? 0.8) * 100);
+    emit(
+      "toast",
+      `已批量确认 ${res.confirmed_count || 0} 条高置信候选（阈值 ≥ ${pct}%）`,
+      "success",
+    );
     await load();
   } catch (error) {
     emit("toast", error?.message || "批量确认失败", "error");
@@ -584,6 +862,96 @@ watch(() => [props.appid, props.refreshKey], load, { immediate: true });
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.user-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.user-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid var(--qop-border);
+  cursor: zoom-in;
+  flex-shrink: 0;
+}
+
+.mini-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid var(--qop-border);
+  flex-shrink: 0;
+}
+
+.avatar-compare-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 2px;
+}
+
+.avatar-compare-card__side {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.compare-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid var(--qop-border-strong);
+  flex-shrink: 0;
+}
+
+.compare-connector {
+  color: var(--qop-muted);
+  flex-shrink: 0;
+}
+
+.dialog-avatar-verify {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--qop-border);
+  background: var(--qop-soft);
+}
+
+.dialog-avatar-verify__side {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dialog-avatar-verify__label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--qop-warning-soft);
+  color: rgb(var(--v-theme-warning));
 }
 
 .icon-mini {

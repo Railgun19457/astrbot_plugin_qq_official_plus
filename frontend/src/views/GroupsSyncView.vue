@@ -6,7 +6,7 @@
         <div>
           <h2 class="section-title">管理员网页登录与真实群名单抓取</h2>
           <div class="section-subtitle">
-            通过纯 HTTPS 扫码登录 qun.qq.com，抓取真实 QQ 号群名单；Cookie 仅存后端内存
+            通过纯 HTTPS 扫码登录 qun.qq.com 抓取真实 QQ 号群名单
           </div>
         </div>
 
@@ -52,6 +52,17 @@
             v-if="localWebSession.logged_in"
             type="button"
             class="action-btn"
+            :disabled="syncingFriends"
+            @click="syncWebFriends"
+          >
+            <v-icon icon="$sync" size="16" :class="{ 'spin-icon': syncingFriends }" />
+            <span>同步好友列表</span>
+          </button>
+
+          <button
+            v-if="localWebSession.logged_in"
+            type="button"
+            class="action-btn"
             @click="logoutWeb"
           >
             退出登录
@@ -61,18 +72,27 @@
 
       <div v-if="webGroups.length" class="web-groups-bar mt-3">
         <div class="web-groups-bar__select">
-          <v-select
+          <v-autocomplete
             v-model="selectedWebGroupQqs"
             :items="webGroupSelectItems"
-            label="选择要抓取真实 QQ 成员名单的群（支持多选）"
+            label="搜索并选择要抓取真实 QQ 成员名单的群（支持输入群号或群名）"
             multiple
             chips
             closable-chips
+            clearable
             density="compact"
             variant="outlined"
             hide-details
           />
         </div>
+        <button
+          type="button"
+          class="action-btn"
+          :class="{ 'action-btn--primary': onlyManagedWebGroups }"
+          @click="onlyManagedWebGroups = !onlyManagedWebGroups"
+        >
+          <span>仅我创建/管理</span>
+        </button>
         <button
           type="button"
           class="action-btn action-btn--primary"
@@ -84,8 +104,14 @@
         </button>
       </div>
 
-      <div v-if="webSnapshots.length" class="snapshot-chips mt-3">
+      <div v-if="webSnapshots.length || webFriendCount > 0" class="snapshot-chips mt-3">
         <span class="cell-sub">已缓存快照：</span>
+        <span
+          v-if="webFriendCount > 0"
+          class="status-pill status-pill--ok mono"
+        >
+          QQ好友 · {{ webFriendCount }}人
+        </span>
         <span
           v-for="snap in webSnapshots"
           :key="snap.group_qq"
@@ -154,8 +180,12 @@
               <td class="mono" :title="grp.group_openid">{{ shortId(grp.group_openid) }}</td>
               <td>
                 <div>{{ grp.group_name || "—" }}</div>
-                <div v-if="grp.member_count != null" class="cell-sub">
-                  官方人数: {{ grp.member_count }}
+                <div v-if="grp.member_count != null || grp.group_class_text" class="cell-sub">
+                  <span v-if="grp.member_count != null">官方人数: {{ grp.member_count }}</span>
+                  <span v-if="grp.group_class_text"> · {{ grp.group_class_text }}</span>
+                </div>
+                <div v-if="grp.group_finger_memo" class="cell-sub" :title="grp.group_finger_memo">
+                  {{ grp.group_finger_memo.slice(0, 28) }}{{ grp.group_finger_memo.length > 28 ? "…" : "" }}
                 </div>
               </td>
               <td class="mono font-weight-medium">
@@ -188,6 +218,16 @@
               </td>
               <td class="text-right">
                 <div class="row-actions">
+                  <button
+                    v-if="grp.group_qq && localWebSession.logged_in"
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    :disabled="syncingWeb"
+                    @click="syncSingleGroupWebMembers(grp)"
+                  >
+                    <v-icon icon="$sync" size="14" />
+                    <span>抓网页名单</span>
+                  </button>
                   <button
                     type="button"
                     class="action-btn action-btn--sm"
@@ -371,19 +411,37 @@
                     <div class="cell-sub">{{ item.web_group_name || "—" }}</div>
                   </td>
                   <td>
-                    <span
-                      class="status-pill mr-2"
-                      :class="
-                        item.confidence === 'high'
-                          ? 'status-pill--ok'
-                          : item.confidence === 'conflict'
-                            ? 'status-pill--err'
-                            : 'status-pill--warn'
-                      "
-                    >
-                      {{ item.confidence }} ({{ item.score }})
-                    </span>
-                    <span class="cell-sub">{{ item.reasons.join(" · ") }}</span>
+                    <div class="d-flex flex-wrap align-center ga-1 mb-1">
+                      <span
+                        class="status-pill"
+                        :class="
+                          item.confidence === 'verified' || item.confidence === 'high'
+                            ? 'status-pill--ok'
+                            : item.confidence === 'conflict'
+                              ? 'status-pill--err'
+                              : 'status-pill--warn'
+                        "
+                      >
+                        {{ groupConfidenceLabel(item.confidence) }} ({{ item.score }})
+                      </span>
+                      <span
+                        v-for="chk in item.checks || []"
+                        :key="chk.key"
+                        class="status-pill"
+                        :class="
+                          chk.status === 'pass'
+                            ? 'status-pill--ok'
+                            : chk.status === 'fail'
+                              ? 'status-pill--err'
+                              : 'status-pill--warn'
+                        "
+                      >
+                        {{ chk.label }}{{ chk.detail ? `: ${chk.detail}` : "" }}
+                      </span>
+                    </div>
+                    <div v-if="!item.checks?.length" class="cell-sub">
+                      {{ item.reasons.join(" · ") }}
+                    </div>
                   </td>
                 </tr>
               </tbody>
@@ -417,22 +475,50 @@
             <v-progress-circular indeterminate color="primary" />
           </div>
           <template v-else>
-            <div class="d-flex flex-wrap ga-2 mb-3">
-              <span class="status-pill status-pill--muted">
-                官机侧 {{ memberMatchDialog.summary.observed_total }} 人
-              </span>
-              <span class="status-pill status-pill--muted">
-                网页快照 {{ memberMatchDialog.summary.web_total }} 人
-              </span>
-              <span class="status-pill status-pill--ok">
-                可导入 {{ memberMatchDialog.summary.matched }} 人
-              </span>
-              <span class="status-pill status-pill--warn">
-                冲突 {{ memberMatchDialog.summary.conflicts }} 人
-              </span>
-              <span class="status-pill status-pill--muted">
-                已有确认 {{ memberMatchDialog.summary.already_confirmed }} 人
-              </span>
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+              <div class="d-flex flex-wrap ga-2">
+                <span class="status-pill status-pill--muted">
+                  官机侧 {{ memberMatchDialog.summary.observed_total }} 人
+                </span>
+                <span class="status-pill status-pill--muted">
+                  网页快照 {{ memberMatchDialog.summary.web_total }} 人
+                </span>
+                <span class="status-pill status-pill--ok">
+                  可导入 {{ memberMatchDialog.summary.matched }} 人
+                </span>
+                <span class="status-pill status-pill--warn">
+                  冲突 {{ memberMatchDialog.summary.conflicts }} 人
+                </span>
+                <span class="status-pill status-pill--muted">
+                  已有确认 {{ memberMatchDialog.summary.already_confirmed }} 人
+                </span>
+                <span
+                  v-if="memberMatchDialog.avatarStats"
+                  class="status-pill status-pill--ok"
+                >
+                  头像命中 {{ memberMatchDialog.avatarStats.avatar_matches }} 对
+                </span>
+              </div>
+              <div class="d-flex ga-2">
+                <button
+                  type="button"
+                  class="action-btn action-btn--sm"
+                  :disabled="memberMatchDialog.loading"
+                  @click="reloadMemberMatchPreview(false, true)"
+                >
+                  <v-icon icon="$autofix" size="14" />
+                  <span>刷新头像重算</span>
+                </button>
+                <button
+                  type="button"
+                  class="action-btn action-btn--sm"
+                  :disabled="memberMatchDialog.loading"
+                  @click="reloadMemberMatchPreview(true, false)"
+                >
+                  <v-icon icon="$sync" size="14" />
+                  <span>补全 /v2/users/info</span>
+                </button>
+              </div>
             </div>
 
             <div v-if="memberMatchDialog.matches.length" class="table-wrap mb-4">
@@ -440,6 +526,7 @@
                 <thead>
                   <tr>
                     <th style="width: 36px">选</th>
+                    <th>头像对照</th>
                     <th>OpenID</th>
                     <th>匹配 QQ</th>
                     <th>昵称 / 群名片</th>
@@ -450,6 +537,34 @@
                 <tbody>
                   <tr v-for="m in memberMatchDialog.matches" :key="m.openid">
                     <td><input v-model="m.selected" type="checkbox" /></td>
+                    <td>
+                      <div
+                        class="avatar-compare-pill"
+                        :class="{ 'avatar-compare-pill--matched': m.avatar_matched }"
+                      >
+                        <div class="tagged-avatar" title="官机 OpenID 头像">
+                          <img
+                            :src="m.official_avatar || officialAvatarUrl(m.openid)"
+                            alt=""
+                            class="mini-avatar"
+                          />
+                          <span class="tagged-avatar__tag tagged-avatar__tag--oid">官</span>
+                        </div>
+                        <v-icon
+                          :icon="m.avatar_matched ? '$check' : '$swap'"
+                          size="14"
+                          :class="m.avatar_matched ? 'compare-ok' : 'compare-muted'"
+                        />
+                        <div class="tagged-avatar" title="真实 QQ 头像">
+                          <img
+                            :src="`https://q1.qlogo.cn/g?b=qq&nk=${m.qq}&s=100`"
+                            alt=""
+                            class="mini-avatar"
+                          />
+                          <span class="tagged-avatar__tag tagged-avatar__tag--qq">Q</span>
+                        </div>
+                      </div>
+                    </td>
                     <td class="mono" :title="m.openid">{{ shortId(m.openid) }}</td>
                     <td class="mono font-weight-medium">{{ m.qq }}</td>
                     <td>
@@ -457,8 +572,36 @@
                       <div v-if="m.group_card" class="cell-sub">{{ m.group_card }}</div>
                     </td>
                     <td>
-                      <div>{{ m.rule }}</div>
-                      <div class="cell-sub mono">{{ Math.round(m.confidence * 100) }}%</div>
+                      <div class="d-flex flex-wrap align-center ga-1 mb-1">
+                        <span
+                          class="status-pill"
+                          :class="
+                            m.verification_level === 'strong' || m.verification_level === 'high'
+                              ? 'status-pill--ok'
+                              : m.verification_level === 'weak'
+                                ? 'status-pill--err'
+                                : 'status-pill--warn'
+                          "
+                        >
+                          {{ verificationLevelLabel(m.verification_level) }} {{ Math.round(m.confidence * 100) }}%
+                        </span>
+                        <span
+                          v-for="(ev, idx) in m.evidence || []"
+                          :key="`${ev.signal}-${idx}`"
+                          class="status-pill"
+                          :class="
+                            ev.status === 'pass'
+                              ? 'status-pill--ok'
+                              : ev.status === 'fail'
+                                ? 'status-pill--err'
+                                : 'status-pill--muted'
+                          "
+                          :title="ev.detail"
+                        >
+                          {{ ev.label }}
+                        </span>
+                      </div>
+                      <div class="cell-sub">{{ m.rule }}</div>
                     </td>
                     <td>
                       <select v-model="m.target_status" class="mini-select">
@@ -481,9 +624,32 @@
                 :key="c.openid"
                 class="conflict-item"
               >
-                <span class="mono">{{ shortId(c.openid) }}</span>
-                <span>({{ c.username || c.member_nickname || "无昵称" }})：</span>
-                <span>{{ c.reason }}</span>
+                <div class="d-flex align-center flex-wrap ga-2">
+                  <img
+                    :src="officialAvatarUrl(c.openid)"
+                    title="官机 OpenID 头像"
+                    alt=""
+                    class="mini-avatar"
+                  />
+                  <span class="mono">{{ shortId(c.openid) }}</span>
+                  <span>({{ c.username || c.member_nickname || "无昵称" }})：</span>
+                  <span>{{ c.reason }}</span>
+                </div>
+                <div v-if="c.candidates?.length" class="d-flex flex-wrap ga-2 mt-2">
+                  <span
+                    v-for="cand in c.candidates"
+                    :key="cand.qq"
+                    class="status-pill status-pill--muted"
+                  >
+                    <img
+                      :src="`https://q1.qlogo.cn/g?b=qq&nk=${cand.qq}&s=100`"
+                      alt=""
+                      class="mini-avatar"
+                    />
+                    <span class="mono">{{ cand.qq }}</span>
+                    <span>{{ cand.nick || cand.card || "" }}</span>
+                  </span>
+                </div>
               </div>
             </div>
           </template>
@@ -522,10 +688,13 @@ const loading = ref(false);
 const busy = ref(false);
 const loadingWebGroups = ref(false);
 const syncingWeb = ref(false);
+const syncingFriends = ref(false);
 const groups = ref([]);
 const webSnapshots = ref([]);
+const webFriendCount = ref(0);
 const webGroups = ref([]);
 const selectedWebGroupQqs = ref([]);
+const onlyManagedWebGroups = ref(false);
 const localWebSession = reactive({
   logged_in: false,
   account_uin: "",
@@ -533,10 +702,17 @@ const localWebSession = reactive({
 });
 
 const webGroupSelectItems = computed(() =>
-  webGroups.value.map((g) => ({
-    title: `${g.group_name || "未命名群"} (${g.group_qq}) [${g.relation}]`,
-    value: g.group_qq,
-  })),
+  webGroups.value
+    .filter(
+      (g) =>
+        !onlyManagedWebGroups.value ||
+        g.relation === "create" ||
+        g.relation === "manage",
+    )
+    .map((g) => ({
+      title: `${g.group_name || "未命名群"} (${g.group_qq}) [${g.relation}]`,
+      value: g.group_qq,
+    })),
 );
 
 const qrDialog = reactive({
@@ -568,6 +744,7 @@ const memberMatchDialog = reactive({
   groupQq: "",
   matches: [],
   conflicts: [],
+  avatarStats: null,
   summary: {
     observed_total: 0,
     web_total: 0,
@@ -576,6 +753,30 @@ const memberMatchDialog = reactive({
     already_confirmed: 0,
   },
 });
+
+function officialAvatarUrl(openid) {
+  return `https://q.qlogo.cn/qqapp/${props.appid}/${openid}/100`;
+}
+
+function groupConfidenceLabel(level) {
+  const map = {
+    verified: "多重强验证",
+    high: "高置信",
+    medium: "中置信",
+    conflict: "冲突待核对",
+  };
+  return map[level] || level || "未知";
+}
+
+function verificationLevelLabel(level) {
+  const map = {
+    strong: "强验证",
+    high: "高置信",
+    medium: "中置信",
+    weak: "需核对",
+  };
+  return map[level] || "候选";
+}
 
 const selectedGroupPairingsCount = computed(
   () => autoMatchDialog.suggestions.filter((s) => s.selected).length,
@@ -614,6 +815,7 @@ async function load() {
     const res = await apiGet("page/groups", { appid: props.appid });
     groups.value = res.groups || [];
     webSnapshots.value = res.web_snapshots || [];
+    webFriendCount.value = res.web_friend_count || 0;
     if (Array.isArray(res.web_groups) && res.web_groups.length) {
       webGroups.value = res.web_groups;
     }
@@ -695,7 +897,11 @@ async function fetchWebGroups() {
     if (res.web_session) {
       Object.assign(localWebSession, res.web_session);
     }
-    emit("toast", `已拉取 ${webGroups.value.length} 个网页群`, "success");
+    const pairedTip = res.auto_paired ? `，自动配对 ${res.auto_paired} 个群` : "";
+    emit("toast", `已拉取 ${webGroups.value.length} 个网页群${pairedTip}`, "success");
+    if (res.auto_paired) {
+      await load();
+    }
   } catch (error) {
     emit("toast", error?.message || "拉取网页群列表失败", "error");
   } finally {
@@ -703,21 +909,56 @@ async function fetchWebGroups() {
   }
 }
 
-async function syncSelectedWebMembers() {
+async function syncWebFriends() {
+  syncingFriends.value = true;
+  try {
+    const res = await apiPost("page/web/sync-friends", {});
+    emit("toast", `已缓存 ${res.saved || 0} 位 QQ 好友（可用于私聊头像比对）`, "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "同步网页好友失败", "error");
+  } finally {
+    syncingFriends.value = false;
+  }
+}
+
+async function syncWebGroupList(groupQqs) {
   syncingWeb.value = true;
   try {
     const res = await apiPost("page/web/sync-members", {
-      group_qqs: selectedWebGroupQqs.value,
+      appid: props.appid,
+      group_qqs: groupQqs,
+      auto_match: true,
     });
-    const okCount = (res.results || []).filter((r) => r.ok).length;
-    const totalSaved = (res.results || []).reduce((acc, r) => acc + (r.saved || 0), 0);
-    emit("toast", `同步完成：${okCount} 个群，共缓存 ${totalSaved} 名成员`, "success");
+    const okList = (res.results || []).filter((r) => r.ok);
+    const totalSaved = okList.reduce((acc, r) => acc + (r.saved || 0), 0);
+    const qinfoCount = okList.filter((r) => r.qinfo_ok).length;
+    const qinfoTip = qinfoCount ? `，qinfo 详情 ${qinfoCount} 个` : "";
+    const matchedTip = res.auto_matched
+      ? `，自动匹配 ${res.auto_matched} 条候选映射`
+      : "";
+    emit(
+      "toast",
+      `同步完成：${okList.length} 个群，共缓存 ${totalSaved} 名成员${qinfoTip}${matchedTip}`,
+      "success",
+    );
     await load();
   } catch (error) {
     emit("toast", error?.message || "同步网页成员失败", "error");
   } finally {
     syncingWeb.value = false;
   }
+}
+
+async function syncSelectedWebMembers() {
+  await syncWebGroupList(selectedWebGroupQqs.value);
+}
+
+async function syncSingleGroupWebMembers(grp) {
+  if (!grp.group_qq) {
+    return;
+  }
+  await syncWebGroupList([grp.group_qq]);
 }
 
 function openGroupDialog(grp) {
@@ -774,19 +1015,19 @@ async function refreshOfficialGroup(grp) {
     const res = await apiPost("page/groups/refresh-official", {
       appid: props.appid,
       group_openid: grp.group_openid,
-      fetch_members: true,
+      fetch_members: false,
     });
-    const mRes = res.members_result;
-    if (mRes && mRes.ok) {
-      emit("toast", `已同步官机群信息及 ${res.saved_members} 名成员`, "success");
-    } else if (mRes) {
-      const codeTip = mRes.qq_code ? ` (qq_code=${mRes.qq_code})` : "";
-      emit(
-        "toast",
-        `已更新群信息；成员列表接口返回 ${mRes.code}${codeTip}: ${mRes.message}`,
-        "warning",
-      );
-    }
+    const g = res.group || {};
+    const parts = [];
+    if (g.group_name) parts.push(g.group_name);
+    if (g.member_count != null) parts.push(`${g.member_count}人`);
+    if (g.group_class_text) parts.push(g.group_class_text);
+    if (g.bot_is_admin === true) parts.push("Bot为管理员");
+    emit(
+      "toast",
+      parts.length ? `已同步官机群信息：${parts.join(" · ")}` : "已同步官机群信息",
+      "success",
+    );
     await load();
   } catch (error) {
     emit("toast", error?.message || "拉取官机数据失败", "error");
@@ -810,7 +1051,9 @@ async function runAutoMatchGroups(refreshOfficial) {
     autoMatchDialog.detectedBotQqs = res.detected_bot_qqs || [];
     autoMatchDialog.suggestions = (res.suggestions || []).map((item) => ({
       ...item,
-      selected: item.confidence === "high" && !item.already_paired,
+      selected:
+        (item.confidence === "verified" || item.confidence === "high") &&
+        !item.already_paired,
     }));
   } catch (error) {
     emit("toast", error?.message || "自动匹配失败", "error");
@@ -856,14 +1099,21 @@ async function applyGroupAutoMatch() {
 
 async function openMemberMatchPreview(grp) {
   memberMatchDialog.open = true;
-  memberMatchDialog.loading = true;
   memberMatchDialog.groupOpenid = grp.group_openid;
   memberMatchDialog.groupQq = grp.group_qq;
+  await reloadMemberMatchPreview(false, false);
+}
+
+async function reloadMemberMatchPreview(enrichUserInfo, forceRefreshAvatars = false) {
+  memberMatchDialog.loading = true;
   try {
     const res = await apiPost("page/groups/member-match-preview", {
       appid: props.appid,
-      group_openid: grp.group_openid,
-      group_qq: grp.group_qq,
+      group_openid: memberMatchDialog.groupOpenid,
+      group_qq: memberMatchDialog.groupQq,
+      enrich_user_info: enrichUserInfo,
+      use_avatar: true,
+      force_refresh_avatars: forceRefreshAvatars,
     });
     memberMatchDialog.matches = (res.matches || []).map((item) => ({
       ...item,
@@ -871,7 +1121,21 @@ async function openMemberMatchPreview(grp) {
       target_status: item.suggested_status || "candidate",
     }));
     memberMatchDialog.conflicts = res.conflicts || [];
+    memberMatchDialog.avatarStats = res.avatar_stats || null;
     Object.assign(memberMatchDialog.summary, res.summary || {});
+    if (enrichUserInfo && res.enrich_summary) {
+      emit(
+        "toast",
+        `已补全 ${res.enrich_summary.enriched} 人资料（无好友关系 ${res.enrich_summary.no_friend}）并重新匹配`,
+        "success",
+      );
+    } else if (forceRefreshAvatars && res.avatar_stats) {
+      emit(
+        "toast",
+        `头像刷新完成：已比对 ${res.avatar_stats.observed_avatars} 位官机成员与 ${res.avatar_stats.web_avatars} 位群成员，命中 ${res.avatar_stats.avatar_matches} 对`,
+        "success",
+      );
+    }
   } catch (error) {
     emit("toast", error?.message || "生成对表预览失败", "error");
   } finally {
@@ -974,5 +1238,61 @@ watch(() => [props.appid, props.refreshKey], load, { immediate: true });
   border-radius: 8px;
   background: var(--qop-warning-soft);
   margin-bottom: 6px;
+}
+
+.avatar-compare-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--qop-border);
+  background: rgba(var(--v-theme-on-surface), 0.03);
+}
+
+.avatar-compare-pill--matched {
+  border-color: rgba(0, 200, 83, 0.35);
+  background: var(--qop-success-soft);
+}
+
+.tagged-avatar {
+  position: relative;
+  display: inline-flex;
+}
+
+.tagged-avatar__tag {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 3px;
+  border-radius: 4px;
+  color: #ffffff;
+}
+
+.tagged-avatar__tag--oid {
+  background: rgb(var(--v-theme-primary));
+}
+
+.tagged-avatar__tag--qq {
+  background: rgb(var(--v-theme-success));
+}
+
+.compare-ok {
+  color: rgb(var(--v-theme-success));
+}
+
+.compare-muted {
+  color: var(--qop-muted);
+}
+
+.mini-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid var(--qop-border);
 }
 </style>

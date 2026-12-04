@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -125,6 +128,10 @@ class GroupMappingRecord:
     group_name: str = ""
     member_count: int | None = None
     bot_is_admin: bool | None = None
+    group_finger_memo: str = ""
+    group_class_text: str = ""
+    group_tags: list[str] = field(default_factory=list)
+    bot_joined_at: int | None = None
     source: str = "event"
     last_seen_at: int = 0
     updated_at: int = 0
@@ -142,6 +149,10 @@ class GroupMappingRecord:
             "group_name": self.group_name,
             "member_count": self.member_count,
             "bot_is_admin": self.bot_is_admin,
+            "group_finger_memo": self.group_finger_memo,
+            "group_class_text": self.group_class_text,
+            "group_tags": list(self.group_tags),
+            "bot_joined_at": self.bot_joined_at,
             "source": self.source,
             "last_seen_at": self.last_seen_at,
             "updated_at": self.updated_at,
@@ -160,8 +171,15 @@ class PluginSettings:
     llm_inject_group_blacklist: list[str] = field(default_factory=list)
     record_groups_from_events: bool = True
     record_members_from_events: bool = True
+    enrich_from_user_info_api: bool = True
+    auto_fetch_group_info: bool = True
+    auto_match_on_message: bool = True
+    auto_pair_groups_on_sync: bool = True
     join_time_tolerance_seconds: int = 5
-    auto_confirm_exact_join_time: bool = False
+    speak_time_tolerance_seconds: int = 15
+    auto_confirm_enabled: bool = True
+    auto_confirm_threshold: float = 0.80
+    enable_avatar_matching: bool = True
     request_timeout_sec: int = 15
     qr_poll_timeout_sec: int = 180
 
@@ -197,6 +215,20 @@ def load_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
             return default
         return max(low, min(high, parsed))
 
+    def _bounded_float(value: Any, default: float, low: float, high: float) -> float:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return default
+        return round(max(low, min(high, parsed)), 2)
+
+    if "auto_confirm_enabled" in match:
+        auto_confirm_enabled = bool(match.get("auto_confirm_enabled", True))
+    elif "auto_confirm_exact_join_time" in match:
+        auto_confirm_enabled = bool(match.get("auto_confirm_exact_join_time", False))
+    else:
+        auto_confirm_enabled = True
+
     return PluginSettings(
         llm_inject_mode=mode,
         llm_inject_temp_only=bool(llm.get("temp_only", False)),
@@ -206,12 +238,21 @@ def load_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
         llm_inject_group_blacklist=_str_list(llm.get("group_blacklist")),
         record_groups_from_events=bool(obs.get("record_groups_from_events", True)),
         record_members_from_events=bool(obs.get("record_members_from_events", True)),
+        enrich_from_user_info_api=bool(obs.get("enrich_from_user_info_api", True)),
+        auto_fetch_group_info=bool(obs.get("auto_fetch_group_info", True)),
+        auto_match_on_message=bool(obs.get("auto_match_on_message", True)),
+        auto_pair_groups_on_sync=bool(obs.get("auto_pair_groups_on_sync", True)),
         join_time_tolerance_seconds=_bounded_int(
             match.get("join_time_tolerance_seconds", 5), 5, 0, 3600
         ),
-        auto_confirm_exact_join_time=bool(
-            match.get("auto_confirm_exact_join_time", False)
+        speak_time_tolerance_seconds=_bounded_int(
+            match.get("speak_time_tolerance_seconds", 15), 15, 0, 3600
         ),
+        auto_confirm_enabled=auto_confirm_enabled,
+        auto_confirm_threshold=_bounded_float(
+            match.get("auto_confirm_threshold", 0.80), 0.80, 0.50, 1.0
+        ),
+        enable_avatar_matching=bool(match.get("enable_avatar_matching", True)),
         request_timeout_sec=_bounded_int(
             web.get("request_timeout_sec", 15), 15, 3, 120
         ),
@@ -219,3 +260,87 @@ def load_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
             web.get("qr_poll_timeout_sec", 180), 180, 30, 600
         ),
     )
+
+
+def settings_to_dict(settings: PluginSettings) -> dict[str, Any]:
+    """Serialize ``PluginSettings`` into the 4-section JSON schema used by the Page UI.
+
+    Args:
+        settings: Active ``PluginSettings`` instance.
+
+    Returns:
+        Nested dictionary with ``llm_inject``, ``observer``, ``matching``, and ``web_login``.
+    """
+    return {
+        "llm_inject": {
+            "mode": settings.llm_inject_mode,
+            "temp_only": settings.llm_inject_temp_only,
+            "include_group_qq": settings.llm_inject_include_group_qq,
+            "include_mentions": settings.llm_inject_include_mentions,
+            "group_whitelist": list(settings.llm_inject_group_whitelist),
+            "group_blacklist": list(settings.llm_inject_group_blacklist),
+        },
+        "observer": {
+            "record_groups_from_events": settings.record_groups_from_events,
+            "record_members_from_events": settings.record_members_from_events,
+            "enrich_from_user_info_api": settings.enrich_from_user_info_api,
+            "auto_fetch_group_info": settings.auto_fetch_group_info,
+            "auto_match_on_message": settings.auto_match_on_message,
+            "auto_pair_groups_on_sync": settings.auto_pair_groups_on_sync,
+        },
+        "matching": {
+            "join_time_tolerance_seconds": settings.join_time_tolerance_seconds,
+            "speak_time_tolerance_seconds": settings.speak_time_tolerance_seconds,
+            "auto_confirm_enabled": settings.auto_confirm_enabled,
+            "auto_confirm_threshold": settings.auto_confirm_threshold,
+            "enable_avatar_matching": settings.enable_avatar_matching,
+        },
+        "web_login": {
+            "request_timeout_sec": settings.request_timeout_sec,
+            "qr_poll_timeout_sec": settings.qr_poll_timeout_sec,
+        },
+    }
+
+
+def save_settings_file(settings_file: Path, settings: PluginSettings) -> None:
+    """Atomically write plugin settings JSON to ``settings_file``.
+
+    Args:
+        settings_file: Destination path inside plugin data directory.
+        settings: Normalized ``PluginSettings`` to persist.
+    """
+    path = Path(settings_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path.write_text(
+        json.dumps(settings_to_dict(settings), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    tmp_path.replace(path)
+
+
+def load_or_migrate_settings_file(
+    settings_file: Path, legacy_raw: Mapping[str, Any] | None = None
+) -> PluginSettings:
+    """Load settings from ``settings.json``, migrating once from legacy AstrBot config.
+
+    Args:
+        settings_file: Standalone JSON settings file path inside plugin data dir.
+        legacy_raw: Optional legacy ``AstrBotConfig`` mapping for one-time migration.
+
+    Returns:
+        Normalized ``PluginSettings`` instance.
+    """
+    path = Path(settings_file)
+    if path.exists():
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, Mapping):
+                return load_settings(parsed)
+        except (OSError, ValueError):
+            pass
+
+    migrated = load_settings(legacy_raw)
+    with suppress(OSError):
+        save_settings_file(path, migrated)
+    return migrated

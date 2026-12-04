@@ -1,10 +1,29 @@
-"""Cross-matching engine for QQ Official groups and group members."""
+"""Unified multi-signal verification engine for QQ Official groups and members.
+
+Combines all currently available non-beta signals into transparent, auditable
+verification evidence for both:
+1. User identity mapping (``openid <-> qq``):
+   - Public avatar similarity (``q.qlogo.cn`` vs ``q1.qlogo.cn``, default filtered)
+   - Join timestamp alignment (``joined_at`` vs ``join_time``)
+   - Last speak timestamp alignment (``last_seen_at`` vs ``last_speak_time``)
+   - Group card & QQ nickname match
+   - Group role consistency
+2. Group pairing (``group_openid <-> group_qq``):
+   - Official Bot QQ presence & admin role consistency in web member list
+   - Official Bot join timestamp consistency (``bot_joined_at`` vs ``join_time``)
+   - Exact group name match
+   - Rich group profile match (``group_finger_memo`` / ``group_class_text`` / ``group_tags``
+     against cached ``web_group_profiles`` / ``qinfo.clt.qq.com``)
+   - Member count consistency
+   - Member overlap (confirmed mappings + observed nicknames)
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from typing import Any
 
+from .avatar import official_avatar_url
 from .models import GroupMappingRecord, UserMappingRecord
 
 
@@ -24,26 +43,45 @@ def _normalize_official_role(role: str | int | None) -> int | None:
     return None
 
 
+def _verification_level(score: float) -> str:
+    if score >= 0.95:
+        return "strong"
+    if score >= 0.80:
+        return "high"
+    if score >= 0.55:
+        return "medium"
+    return "weak"
+
+
 def match_group_members(
     observed_members: list[dict[str, Any]],
     web_members: list[dict[str, Any]],
     existing_mappings: list[UserMappingRecord],
     *,
     tolerance_seconds: int = 5,
-    auto_confirm_exact_join_time: bool = False,
+    speak_time_tolerance_seconds: int = 15,
+    auto_confirm_enabled: bool = False,
+    auto_confirm_threshold: float = 0.80,
+    avatar_signals: dict[str, dict[str, dict[str, Any]]] | None = None,
+    appid: str = "",
 ) -> dict[str, Any]:
-    """Match official-side members against web-scraped QQ members for one group.
+    """Match official-side members against web-scraped QQ members with structured evidence.
 
     Never overwrites existing ``confirmed`` records. Conflicting or ambiguous
     matches are surfaced separately for manual review.
 
     Args:
-        observed_members: Official-side members (from API or message events).
-        web_members: Real QQ members scraped from ``qun.qq.com``.
+        observed_members: Official-side members (from events, ``/members/{openid}``,
+            ``/users/{openid}/info``, or ``/members`` when permitted).
+        web_members: Real QQ members scraped from ``qun.qq.com`` (or ``web_friends``).
         existing_mappings: All existing user mappings for this AppID.
         tolerance_seconds: Allowed Unix-second delta between ``joined_at`` and ``join_time``.
-        auto_confirm_exact_join_time: When True, exact ``join_time + nick`` unique
-            matches default to ``suggested_status='confirmed'``.
+        speak_time_tolerance_seconds: Allowed Unix-second delta between observed
+            message timestamp ``last_seen_at`` and web ``last_speak_time``.
+        auto_confirm_exact_join_time: When True, ``strong`` unique matches
+            (``confidence >= 0.95``) default to ``suggested_status='confirmed'``.
+        avatar_signals: Optional ``openid -> {uin -> compare_dict}`` map from ``AvatarMatcher``.
+        appid: Official Bot AppID (used to synthesize fallback OpenID avatar URLs).
 
     Returns:
         Preview dict with ``matches``, ``conflicts``, ``already_confirmed``,
@@ -55,6 +93,7 @@ def match_group_members(
         for item in existing_mappings
         if item.status == "confirmed" and item.qq
     }
+    av_signals = avatar_signals or {}
 
     already_confirmed: list[dict[str, Any]] = []
     pending_observed: list[dict[str, Any]] = []
@@ -76,59 +115,263 @@ def match_group_members(
             continue
         pending_observed.append(obs)
 
-    # Evaluate candidate web matches for every pending official member.
-    per_openid_candidates: dict[str, list[tuple[float, str, dict[str, Any]]]] = {}
+    # Candidate tuple: (tier_rank, score, rule, evidence, web_dict, meta)
+    per_openid_candidates: dict[
+        str,
+        list[
+            tuple[
+                int,
+                float,
+                str,
+                list[dict[str, str]],
+                dict[str, Any],
+                dict[str, Any],
+            ]
+        ],
+    ] = {}
+
     for obs in pending_observed:
         openid = str(obs["openid"])
         obs_nick = _norm(obs.get("username"))
         obs_card = _norm(obs.get("member_nickname"))
         obs_join = obs.get("joined_at")
+        obs_seen = int(obs.get("last_seen_at") or 0)
         obs_role = _normalize_official_role(obs.get("member_role"))
+        oid_av_map = av_signals.get(openid, {})
 
-        tier1: list[tuple[float, str, dict[str, Any]]] = []
-        tier2: list[tuple[float, str, dict[str, Any]]] = []
-        tier3: list[tuple[float, str, dict[str, Any]]] = []
-        tier4: list[tuple[float, str, dict[str, Any]]] = []
+        buckets: dict[
+            int,
+            list[
+                tuple[
+                    int,
+                    float,
+                    str,
+                    list[dict[str, str]],
+                    dict[str, Any],
+                    dict[str, Any],
+                ]
+            ],
+        ] = defaultdict(list)
 
         for web in web_members:
+            uin = str(web.get("uin") or "").strip()
+            if not uin:
+                continue
             web_nick = _norm(web.get("nick"))
             web_card = _norm(web.get("card"))
             web_join = int(web.get("join_time") or 0)
+            web_speak = int(web.get("last_speak_time") or 0)
             web_role = int(web.get("role", 2))
 
-            time_ok = (
+            join_ok = (
                 obs_join is not None
                 and web_join > 0
                 and abs(int(obs_join) - web_join) <= tolerance_seconds
             )
+            speak_delta = (
+                abs(obs_seen - web_speak) if obs_seen > 0 and web_speak > 0 else None
+            )
+            speak_ok = (
+                speak_delta is not None and speak_delta <= speak_time_tolerance_seconds
+            )
             nick_ok = bool(obs_nick) and obs_nick == web_nick
-            card_ok = bool(obs_card) and obs_card == web_card
+            card_ok = bool(obs_card) and bool(web_card) and obs_card == web_card
             role_match = obs_role is not None and obs_role == web_role
+            role_conflict = obs_role is not None and obs_role != web_role
 
-            if time_ok and (nick_ok or card_ok):
-                reason = "入群时间 + 昵称一致"
+            av = oid_av_map.get(uin)
+            av_matched = bool(av and av.get("matched"))
+            av_mismatched = bool(av and av.get("mismatched"))
+            av_default = bool(av and av.get("is_default"))
+            av_mad = av.get("mad") if av else None
+
+            evidence: list[dict[str, str]] = []
+            if av_matched:
+                mad_txt = f"MAD={av_mad}" if av_mad is not None else "像素一致"
+                evidence.append(
+                    {
+                        "signal": "avatar",
+                        "label": "头像一致",
+                        "status": "pass",
+                        "detail": mad_txt,
+                    }
+                )
+            elif av_mismatched:
+                mad_txt = f"MAD={av_mad}" if av_mad is not None else "差异较大"
+                evidence.append(
+                    {
+                        "signal": "avatar",
+                        "label": "头像不一致",
+                        "status": "fail",
+                        "detail": mad_txt,
+                    }
+                )
+            elif av_default:
+                evidence.append(
+                    {
+                        "signal": "avatar",
+                        "label": "默认头像",
+                        "status": "warn",
+                        "detail": "默认企鹅头像不作为独立依据",
+                    }
+                )
+            if join_ok:
+                evidence.append(
+                    {
+                        "signal": "join_time",
+                        "label": "入群时间一致",
+                        "status": "pass",
+                        "detail": f"Δ={abs(int(obs_join) - web_join)}s",
+                    }
+                )
+            if speak_ok and speak_delta is not None:
+                evidence.append(
+                    {
+                        "signal": "speak_time",
+                        "label": "发言时间一致",
+                        "status": "pass",
+                        "detail": f"Δ={speak_delta}s",
+                    }
+                )
+            if card_ok:
+                evidence.append(
+                    {
+                        "signal": "card",
+                        "label": "群名片一致",
+                        "status": "pass",
+                        "detail": web_card,
+                    }
+                )
+            if nick_ok:
+                evidence.append(
+                    {
+                        "signal": "nick",
+                        "label": "QQ 昵称一致",
+                        "status": "pass",
+                        "detail": web_nick,
+                    }
+                )
+            if role_match:
+                evidence.append(
+                    {
+                        "signal": "role",
+                        "label": "群角色一致",
+                        "status": "pass",
+                        "detail": str(web_role),
+                    }
+                )
+            elif role_conflict:
+                evidence.append(
+                    {
+                        "signal": "role",
+                        "label": "群角色不一致",
+                        "status": "warn",
+                        "detail": f"{obs_role} vs {web_role}",
+                    }
+                )
+
+            tier: int | None = None
+            score = 0.0
+            rule = ""
+
+            if av_matched and (join_ok or speak_ok or nick_ok or card_ok):
+                tier = 0
+                parts = ["头像一致"]
+                if join_ok:
+                    parts.append("入群时间一致")
+                if speak_ok:
+                    parts.append("发言时间一致")
                 if card_ok:
-                    reason = "入群时间 + 群名片一致"
+                    parts.append("群名片一致")
+                elif nick_ok:
+                    parts.append("昵称一致")
+                score = 0.99 if (join_ok or speak_ok or (nick_ok and card_ok)) else 0.98
+                rule = " + ".join(parts)
+            elif join_ok and (nick_ok or card_ok) and not av_mismatched:
+                tier = 1
                 score = 0.98 if role_match else 0.96
-                tier1.append((score, reason, web))
-            elif time_ok:
-                score = 0.88 if role_match else 0.84
-                reason = "入群时间一致（角色一致）" if role_match else "入群时间一致"
-                tier2.append((score, reason, web))
+                rule = "入群时间 + 群名片一致" if card_ok else "入群时间 + 昵称一致"
+            elif av_matched:
+                tier = 1
+                mad_hint = f" (MAD={av_mad})" if av_mad is not None else ""
+                score = 0.96 if role_match else 0.95
+                rule = f"头像像素高度一致{mad_hint}"
+            elif speak_ok and (nick_ok or card_ok) and not av_mismatched:
+                tier = 2
+                score = 0.93 if role_match else 0.91
+                rule = "发言时间 + 群名片一致" if card_ok else "发言时间 + 昵称一致"
+            elif join_ok and not av_mismatched:
+                tier = 3
+                score = 0.88 if role_match else 0.85
+                rule = "入群时间一致（角色一致）" if role_match else "入群时间一致"
+            elif speak_ok and not av_mismatched:
+                tier = 3
+                score = 0.86 if role_match else 0.84
+                rule = f"最近发言时间一致 (Δ={speak_delta}s)"
             elif nick_ok and card_ok:
-                score = 0.82 if role_match else 0.78
-                tier3.append((score, "QQ 昵称 + 群名片一致", web))
+                if av_mismatched:
+                    tier = 6
+                    score = 0.40
+                    rule = "昵称与群名片一致（但头像不一致，请核对）"
+                else:
+                    tier = 4
+                    score = 0.82 if role_match else 0.78
+                    rule = "QQ 昵称 + 群名片一致"
             elif nick_ok:
-                score = 0.62 if role_match else 0.58
-                tier4.append((score, "QQ 昵称一致", web))
+                if av_mismatched:
+                    tier = 6
+                    score = 0.35
+                    rule = "QQ 昵称一致（但头像不一致，请核对）"
+                else:
+                    tier = 5
+                    score = 0.62 if role_match else 0.58
+                    rule = "QQ 昵称一致"
             elif not obs_nick and card_ok:
-                tier4.append((0.55, "群名片一致", web))
+                if av_mismatched:
+                    tier = 6
+                    score = 0.35
+                    rule = "群名片一致（但头像不一致，请核对）"
+                else:
+                    tier = 5
+                    score = 0.55
+                    rule = "群名片一致"
 
-        chosen = tier1 or tier2 or tier3 or tier4
-        per_openid_candidates[openid] = chosen
+            if tier is not None:
+                if role_conflict and score > 0.45:
+                    score = max(0.45, round(score - 0.08, 2))
+                buckets[tier].append(
+                    (
+                        tier,
+                        score,
+                        rule,
+                        evidence,
+                        web,
+                        {
+                            "avatar_matched": av_matched,
+                            "avatar_mad": av_mad,
+                            "speak_time_delta": speak_delta if speak_ok else None,
+                        },
+                    )
+                )
+
+        if buckets:
+            best_tier = min(buckets.keys())
+            per_openid_candidates[openid] = buckets[best_tier]
+        else:
+            per_openid_candidates[openid] = []
 
     # Detect unique 1-to-1 matches vs multi-hit / reverse collisions.
-    provisional: dict[str, tuple[float, str, dict[str, Any], dict[str, Any]]] = {}
+    provisional: dict[
+        str,
+        tuple[
+            float,
+            str,
+            list[dict[str, str]],
+            dict[str, Any],
+            dict[str, Any],
+            dict[str, Any],
+        ],
+    ] = {}
     qq_claims: dict[str, list[str]] = defaultdict(list)
     conflicts: list[dict[str, Any]] = []
     unmatched: list[dict[str, Any]] = []
@@ -143,6 +386,7 @@ def match_group_members(
                     "username": obs.get("username", ""),
                     "member_nickname": obs.get("member_nickname", ""),
                     "joined_at": obs.get("joined_at"),
+                    "last_seen_at": obs.get("last_seen_at"),
                     "source": obs.get("source", "event"),
                 }
             )
@@ -153,21 +397,24 @@ def match_group_members(
                     "openid": openid,
                     "username": obs.get("username", ""),
                     "member_nickname": obs.get("member_nickname", ""),
-                    "reason": f"命中 {len(candidates)} 个同名或同入群时间成员，需人工核对",
+                    "reason": f"命中 {len(candidates)} 个同级别候选成员，需人工核对",
                     "candidates": [
                         {
                             "qq": str(web["uin"]),
                             "nick": web.get("nick", ""),
                             "card": web.get("card", ""),
                             "join_time": web.get("join_time", 0),
+                            "last_speak_time": web.get("last_speak_time", 0),
                             "rule": rule,
+                            "evidence": ev,
                         }
-                        for _, rule, web in candidates[:5]
+                        for _, _, rule, ev, web, _ in candidates[:5]
                     ],
                 }
             )
             continue
-        score, rule, web = candidates[0]
+
+        _, score, rule, evidence, web, meta = candidates[0]
         qq = str(web["uin"])
         existing_owner = confirmed_qq_owner.get(qq)
         if existing_owner and existing_owner != openid:
@@ -183,17 +430,19 @@ def match_group_members(
                             "nick": web.get("nick", ""),
                             "card": web.get("card", ""),
                             "join_time": web.get("join_time", 0),
+                            "last_speak_time": web.get("last_speak_time", 0),
                             "rule": rule,
+                            "evidence": evidence,
                         }
                     ],
                 }
             )
             continue
-        provisional[openid] = (score, rule, web, obs)
+        provisional[openid] = (score, rule, evidence, web, obs, meta)
         qq_claims[qq].append(openid)
 
     matches: list[dict[str, Any]] = []
-    for openid, (score, rule, web, obs) in provisional.items():
+    for openid, (score, rule, evidence, web, obs, meta) in provisional.items():
         qq = str(web["uin"])
         if len(qq_claims[qq]) > 1:
             conflicts.append(
@@ -208,35 +457,59 @@ def match_group_members(
                             "nick": web.get("nick", ""),
                             "card": web.get("card", ""),
                             "join_time": web.get("join_time", 0),
+                            "last_speak_time": web.get("last_speak_time", 0),
                             "rule": rule,
+                            "evidence": evidence,
                         }
                     ],
                 }
             )
             continue
+
+        av_matched = bool(meta.get("avatar_matched"))
+        rounded_score = round(score, 2)
         suggested_status = (
             "confirmed"
-            if auto_confirm_exact_join_time and score >= 0.95
+            if auto_confirm_enabled and rounded_score >= float(auto_confirm_threshold)
             else "candidate"
         )
+        official_avatar = str(obs.get("avatar") or "").strip() or (
+            official_avatar_url(appid, openid) if appid else ""
+        )
+        if av_matched and obs.get("source") != "official_api":
+            match_source = "avatar_match"
+        elif (
+            meta.get("speak_time_delta") is not None
+            and obs.get("source") != "official_api"
+        ):
+            match_source = "speak_time_match"
+        elif obs.get("source") == "official_api":
+            match_source = "official_members_sync"
+        else:
+            match_source = "event_match"
+
         matches.append(
             {
                 "openid": openid,
                 "qq": qq,
-                "confidence": round(score, 2),
+                "confidence": rounded_score,
+                "verification_level": _verification_level(rounded_score),
                 "rule": rule,
+                "evidence": evidence,
                 "suggested_status": suggested_status,
-                "source": (
-                    "official_members_sync"
-                    if obs.get("source") == "official_api"
-                    else "event_match"
-                ),
+                "source": match_source,
                 "nickname": web.get("nick") or obs.get("username") or "",
                 "group_card": web.get("card") or obs.get("member_nickname") or "",
                 "official_username": obs.get("username") or "",
                 "official_card": obs.get("member_nickname") or "",
+                "official_avatar": official_avatar,
+                "avatar_matched": av_matched,
+                "avatar_mad": meta.get("avatar_mad"),
+                "speak_time_delta": meta.get("speak_time_delta"),
                 "joined_at": obs.get("joined_at"),
                 "web_join_time": web.get("join_time") or 0,
+                "last_seen_at": obs.get("last_seen_at") or 0,
+                "web_last_speak_time": web.get("last_speak_time") or 0,
             }
         )
 
@@ -251,6 +524,9 @@ def match_group_members(
             "web_total": len(web_members),
             "matched": len(matches),
             "high_confidence": sum(1 for item in matches if item["confidence"] >= 0.9),
+            "strong_verified": sum(
+                1 for item in matches if item["verification_level"] == "strong"
+            ),
             "conflicts": len(conflicts),
             "already_confirmed": len(already_confirmed),
             "unmatched": len(unmatched),
@@ -265,30 +541,39 @@ def match_groups_automatically(
     bot_qq: str = "",
     bot_name: str = "",
     web_members_by_group: dict[str, list[dict[str, Any]]] | None = None,
+    web_profiles_by_group: dict[str, dict[str, Any]] | None = None,
     observed_by_group: dict[str, list[dict[str, Any]]] | None = None,
+    confirmed_qq_by_openid: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Suggest automatic ``group_openid <-> group_qq`` pairings using multi-signal scoring.
+    """Verify and suggest ``group_openid <-> group_qq`` pairings using unified checks.
 
-    Signals used:
-    1. Official Bot's own QQ number or nickname appearing in ``web_group_members``
-       (plus verifying admin role consistency when ``bot_state`` reports admin).
-    2. Exact group name match between Official ``/info`` and ``qun.qq.com`` ``get_group_list``.
-    3. Member count match between Official ``/info`` and scraped ``web_group_members``.
-    4. Member nickname overlap between official observations and web snapshots.
+    Verification dimensions:
+    1. ``bot_presence``: Official Bot QQ or nickname appears in ``web_group_members``.
+    2. ``bot_join_time``: Official ``bot_joined_at`` matches web ``join_time`` of Bot QQ.
+    3. ``bot_admin_role``: Official ``bot_state`` admin flag matches web ``role == 1``.
+    4. ``group_name``: Exact normalized group name match.
+    5. ``group_intro_tags``: Official ``group_finger_memo`` / ``group_class_text`` /
+       ``group_tags`` match cached ``web_group_profiles`` (e.g. from ``qinfo.clt.qq.com``).
+    6. ``member_count``: Official ``group_member_num`` matches web member count.
+    7. ``member_overlap``: Overlap of already-confirmed QQ mappings and observed nicknames.
 
     Args:
         official_groups: Registered ``GroupMappingRecord`` entries for one AppID.
-        web_groups: Group list entries from ``qun.qq.com`` (and/or web snapshots).
+        web_groups: Group list entries from ``qun.qq.com``.
         bot_qq: Optional known numeric QQ number of the Official Bot.
         bot_name: Optional Official Bot nickname from ``GET /users/@me``.
         web_members_by_group: Cached ``group_qq -> members`` snapshots.
+        web_profiles_by_group: Cached ``group_qq -> rich profile`` dicts (qinfo/web).
         observed_by_group: Cached ``group_openid -> observed_members`` lists.
+        confirmed_qq_by_openid: Confirmed ``openid -> qq`` mappings for this AppID.
 
     Returns:
         Dictionary containing ``suggestions``, ``detected_bot_qqs``, and ``summary``.
     """
     web_map = web_members_by_group or {}
+    profile_map = web_profiles_by_group or {}
     obs_map = observed_by_group or {}
+    confirmed_map = confirmed_qq_by_openid or {}
     clean_bot_qq = str(bot_qq or "").strip()
     norm_bot_name = _norm(bot_name)
 
@@ -324,17 +609,18 @@ def match_groups_automatically(
         ),
     )
 
-    # Index web groups by group_qq, merging any snapshot-only groups.
+    # Index web groups by group_qq, merging snapshot-only and profile-only groups.
     web_group_index: dict[str, dict[str, Any]] = {}
     for wg in web_groups:
         gc = str(wg.get("group_qq") or "").strip()
         if gc:
             web_group_index[gc] = dict(wg)
-    for gc in web_map:
+    for gc in set(web_map.keys()) | set(profile_map.keys()):
         if gc not in web_group_index:
+            prof = profile_map.get(gc) or {}
             web_group_index[gc] = {
                 "group_qq": gc,
-                "group_name": "",
+                "group_name": prof.get("group_name", ""),
                 "relation": "snapshot",
             }
 
@@ -343,83 +629,248 @@ def match_groups_automatically(
 
     for og in official_groups:
         og_name = _norm(og.group_name)
+        og_memo = _norm(og.group_finger_memo)
+        og_class = _norm(og.group_class_text)
+        og_tags = {_norm(t) for t in (og.group_tags or []) if _norm(t)}
         og_obs = obs_map.get(og.group_openid, [])
         og_obs_nicks = {
             _norm(m.get("username")) for m in og_obs if _norm(m.get("username"))
         }
+        og_confirmed_qqs = {
+            confirmed_map[str(m.get("openid") or "")]
+            for m in og_obs
+            if str(m.get("openid") or "") in confirmed_map
+        }
 
-        scored: list[tuple[int, list[str], dict[str, Any]]] = []
+        scored: list[tuple[int, list[str], list[dict[str, Any]], dict[str, Any]]] = []
         for gc, wg in web_group_index.items():
             score = 0
             reasons: list[str] = []
+            checks: list[dict[str, Any]] = []
             w_members = web_map.get(gc, [])
+            w_profile = profile_map.get(gc) or {}
 
-            # Signal 1: Bot presence & admin role consistency in web member list.
+            # 1. Bot presence in web member list.
             bot_member: dict[str, Any] | None = None
             if clean_bot_qq and w_members:
                 for mem in w_members:
                     if str(mem.get("uin") or "").strip() == clean_bot_qq:
                         bot_member = mem
                         score += 50
-                        reasons.append(f"Bot QQ ({clean_bot_qq}) 在群内")
+                        msg = f"Bot QQ ({clean_bot_qq}) 在群内"
+                        reasons.append(msg)
+                        checks.append(
+                            {
+                                "key": "bot_presence",
+                                "label": "Bot 在群",
+                                "status": "pass",
+                                "weight": 50,
+                                "detail": clean_bot_qq,
+                            }
+                        )
                         break
             elif norm_bot_name and w_members:
                 for mem in w_members:
                     if _norm(mem.get("nick")) == norm_bot_name:
                         bot_member = mem
                         score += 30
-                        reasons.append(f"群内存在同名 Bot ({mem.get('uin')})")
+                        msg = f"群内存在同名 Bot ({mem.get('uin')})"
+                        reasons.append(msg)
+                        checks.append(
+                            {
+                                "key": "bot_presence",
+                                "label": "同名 Bot 在群",
+                                "status": "pass",
+                                "weight": 30,
+                                "detail": str(mem.get("uin") or ""),
+                            }
+                        )
                         break
 
+            # 2. Bot join timestamp alignment.
+            if bot_member is not None and og.bot_joined_at:
+                bot_web_join = int(bot_member.get("join_time") or 0)
+                if bot_web_join > 0 and abs(int(og.bot_joined_at) - bot_web_join) <= 10:
+                    score += 45
+                    reasons.append("Bot 入群时间秒级一致")
+                    checks.append(
+                        {
+                            "key": "bot_join_time",
+                            "label": "Bot 入群时间一致",
+                            "status": "pass",
+                            "weight": 45,
+                            "detail": f"Δ={abs(int(og.bot_joined_at) - bot_web_join)}s",
+                        }
+                    )
+
+            # 3. Bot admin role consistency.
             if bot_member is not None and og.bot_is_admin is not None:
                 web_is_admin = int(bot_member.get("role", 2)) == 1
                 if og.bot_is_admin and web_is_admin:
                     score += 20
                     reasons.append("Bot 群管理员身份一致")
+                    checks.append(
+                        {
+                            "key": "bot_admin_role",
+                            "label": "Bot 管理员一致",
+                            "status": "pass",
+                            "weight": 20,
+                            "detail": "admin",
+                        }
+                    )
                 elif og.bot_is_admin != web_is_admin:
                     score -= 15
                     reasons.append("Bot 管理员身份不一致")
+                    checks.append(
+                        {
+                            "key": "bot_admin_role",
+                            "label": "Bot 管理员不一致",
+                            "status": "fail",
+                            "weight": -15,
+                            "detail": f"{og.bot_is_admin} vs {web_is_admin}",
+                        }
+                    )
 
-            # Signal 2: Exact group name match.
-            wg_name = _norm(wg.get("group_name"))
+            # 4. Exact group name match.
+            wg_name = _norm(wg.get("group_name") or w_profile.get("group_name"))
             if og_name and wg_name and og_name == wg_name:
                 score += 35
                 reasons.append("群名称完全一致")
+                checks.append(
+                    {
+                        "key": "group_name",
+                        "label": "群名称一致",
+                        "status": "pass",
+                        "weight": 35,
+                        "detail": wg_name,
+                    }
+                )
 
-            # Signal 3: Member count match.
-            if og.member_count is not None and w_members:
-                diff = abs(int(og.member_count) - len(w_members))
+            # 5. Rich group profile match (intro / class / tags from qinfo.clt.qq.com).
+            w_intro = _norm(w_profile.get("intro"))
+            if og_memo and w_intro and og_memo == w_intro:
+                score += 40
+                reasons.append("群简介完全一致")
+                checks.append(
+                    {
+                        "key": "group_intro",
+                        "label": "群简介一致",
+                        "status": "pass",
+                        "weight": 40,
+                        "detail": w_intro[:24],
+                    }
+                )
+            w_class = _norm(w_profile.get("class_text"))
+            if og_class and w_class and og_class == w_class:
+                score += 15
+                reasons.append(f"群分类一致 ({w_class})")
+                checks.append(
+                    {
+                        "key": "group_class",
+                        "label": "群分类一致",
+                        "status": "pass",
+                        "weight": 15,
+                        "detail": w_class,
+                    }
+                )
+            w_tags = {_norm(t) for t in (w_profile.get("tags") or []) if _norm(t)}
+            tag_overlap = len(og_tags & w_tags)
+            if tag_overlap > 0:
+                pts = min(25, tag_overlap * 10)
+                score += pts
+                reasons.append(f"群标签重合 {tag_overlap} 项")
+                checks.append(
+                    {
+                        "key": "group_tags",
+                        "label": "群标签重合",
+                        "status": "pass",
+                        "weight": pts,
+                        "detail": f"{tag_overlap} 项",
+                    }
+                )
+
+            # 6. Member count consistency.
+            web_cnt = len(w_members) if w_members else w_profile.get("member_count")
+            if og.member_count is not None and web_cnt:
+                diff = abs(int(og.member_count) - int(web_cnt))
                 if diff == 0:
                     score += 25
-                    reasons.append(f"群人数一致 ({len(w_members)})")
+                    reasons.append(f"群人数一致 ({web_cnt})")
+                    checks.append(
+                        {
+                            "key": "member_count",
+                            "label": "群人数一致",
+                            "status": "pass",
+                            "weight": 25,
+                            "detail": str(web_cnt),
+                        }
+                    )
                 elif diff <= 2:
                     score += 10
-                    reasons.append(
-                        f"群人数接近 ({len(w_members)} vs {og.member_count})"
+                    reasons.append(f"群人数接近 ({web_cnt} vs {og.member_count})")
+                    checks.append(
+                        {
+                            "key": "member_count",
+                            "label": "群人数接近",
+                            "status": "warn",
+                            "weight": 10,
+                            "detail": f"{web_cnt} vs {og.member_count}",
+                        }
                     )
 
-            # Signal 4: Member nickname overlap.
-            if og_obs_nicks and w_members:
-                w_nicks = {
-                    _norm(m.get("nick")) for m in w_members if _norm(m.get("nick"))
-                }
-                overlap = len(og_obs_nicks & w_nicks)
-                if overlap > 0:
-                    score += min(40, overlap * 10)
-                    reasons.append(f"成员昵称重合 {overlap} 人")
+            # 7. Member overlap (confirmed QQ mappings + observed nicknames).
+            if w_members:
+                w_uins = {str(m.get("uin") or "").strip() for m in w_members}
+                confirmed_overlap = len(og_confirmed_qqs & w_uins)
+                if confirmed_overlap > 0:
+                    pts = min(50, confirmed_overlap * 25)
+                    score += pts
+                    reasons.append(f"已确认成员重合 {confirmed_overlap} 人")
+                    checks.append(
+                        {
+                            "key": "confirmed_members",
+                            "label": "已确认成员重合",
+                            "status": "pass",
+                            "weight": pts,
+                            "detail": f"{confirmed_overlap} 人",
+                        }
+                    )
+                if og_obs_nicks:
+                    w_nicks = {
+                        _norm(m.get("nick")) for m in w_members if _norm(m.get("nick"))
+                    }
+                    overlap = len(og_obs_nicks & w_nicks)
+                    if overlap > 0:
+                        pts = min(40, overlap * 10)
+                        score += pts
+                        reasons.append(f"成员昵称重合 {overlap} 人")
+                        checks.append(
+                            {
+                                "key": "member_overlap",
+                                "label": "成员昵称重合",
+                                "status": "pass",
+                                "weight": pts,
+                                "detail": f"{overlap} 人",
+                            }
+                        )
 
             if score >= 30:
-                scored.append((score, reasons, wg))
+                scored.append((score, reasons, checks, wg))
 
-        scored.sort(key=lambda item: (-item[0], item[2]["group_qq"]))
+        scored.sort(key=lambda item: (-item[0], item[3]["group_qq"]))
         if not scored:
             continue
-        top_score, top_reasons, top_wg = scored[0]
+        top_score, top_reasons, top_checks, top_wg = scored[0]
         ambiguous = len(scored) > 1 and (top_score - scored[1][0]) < 15
-        confidence = "high" if (top_score >= 60 and not ambiguous) else "medium"
         if ambiguous:
             confidence = "conflict"
             top_reasons = [*top_reasons, f"存在 {len(scored)} 个接近候选群，请人工确认"]
+        elif top_score >= 70:
+            confidence = "verified"
+        elif top_score >= 55:
+            confidence = "high"
+        else:
+            confidence = "medium"
 
         suggestions.append(
             {
@@ -431,11 +882,12 @@ def match_groups_automatically(
                 "score": top_score,
                 "confidence": confidence,
                 "reasons": top_reasons,
+                "checks": top_checks,
                 "already_paired": bool(og.group_qq),
                 "alternatives": [
                     {
-                        "group_qq": item[2]["group_qq"],
-                        "group_name": item[2].get("group_name", ""),
+                        "group_qq": item[3]["group_qq"],
+                        "group_name": item[3].get("group_name", ""),
                         "score": item[0],
                         "reasons": item[1],
                     }
@@ -459,7 +911,7 @@ def match_groups_automatically(
             "web_groups": len(web_group_index),
             "suggested": len(suggestions),
             "high_confidence": sum(
-                1 for item in suggestions if item["confidence"] == "high"
+                1 for item in suggestions if item["confidence"] in {"verified", "high"}
             ),
         },
     }

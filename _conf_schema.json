@@ -1,105 +1,33 @@
 {
+  "console_config_notice": {
+    "description": "配置管理入口",
+    "hint": "",
+    "obvious_hint": true,
+    "type": "string",
+    "readonly": true,
+    "options": [
+      "左侧边栏「QQ 官机增强 → 配置」"
+    ],
+    "default": "左侧边栏「QQ 官机增强 → 配置」"
+  },
   "llm_inject": {
-    "description": "聊天上下文 QQ 号注入",
-    "type": "object",
-    "items": {
-      "mode": {
-        "description": "注入模式",
-        "hint": "follow_identifier：跟随 AstrBot 的发送者标识(identifier)开关；always：始终注入；disabled：禁用聊天注入。",
-        "type": "string",
-        "options": ["follow_identifier", "always", "disabled"],
-        "default": "follow_identifier"
-      },
-      "temp_only": {
-        "description": "仅当轮临时注入",
-        "hint": "开启后标记为临时提醒（不写入对话历史）；关闭则随对话持久化，方便群聊多轮区分发言人。",
-        "type": "bool",
-        "default": false
-      },
-      "include_group_qq": {
-        "description": "附带真实群号",
-        "hint": "当该群已配对真实 QQ 群号时，在注入提醒中一并附带 Group QQ。",
-        "type": "bool",
-        "default": true
-      },
-      "include_mentions": {
-        "description": "附带被 @ 成员的 QQ 号",
-        "hint": "若当前消息 @ 了其他成员且已存在已确认映射，在提醒中一并附带。",
-        "type": "bool",
-        "default": false
-      },
-      "group_whitelist": {
-        "description": "群聊白名单",
-        "hint": "留空不限制；填入 group_openid 或真实群号后，仅在这些群启用聊天注入。",
-        "type": "list",
-        "items": {
-          "type": "string"
-        },
-        "default": []
-      },
-      "group_blacklist": {
-        "description": "群聊黑名单",
-        "hint": "填入 group_openid 或真实群号，在这些群中禁用聊天注入。",
-        "type": "list",
-        "items": {
-          "type": "string"
-        },
-        "default": []
-      }
-    }
+    "type": "dict",
+    "invisible": true,
+    "default": {}
   },
   "observer": {
-    "description": "被动发现与成员采集",
-    "type": "object",
-    "items": {
-      "record_groups_from_events": {
-        "description": "自动登记见过的群",
-        "hint": "收到官机群消息时自动登记 group_openid 和群名，便于页面选择与管理。",
-        "type": "bool",
-        "default": true
-      },
-      "record_members_from_events": {
-        "description": "采集事件成员信息",
-        "hint": "从官机消息事件中采集发送者与被 @ 成员的原始昵称、群名片，用于辅助匹配。",
-        "type": "bool",
-        "default": true
-      }
-    }
+    "type": "dict",
+    "invisible": true,
+    "default": {}
   },
   "matching": {
-    "description": "自动匹配策略",
-    "type": "object",
-    "items": {
-      "join_time_tolerance_seconds": {
-        "description": "入群时间对齐容差（秒）",
-        "hint": "比对官机 joined_at 与网页 join_time 时允许的最大秒级误差。",
-        "type": "int",
-        "default": 5
-      },
-      "auto_confirm_exact_join_time": {
-        "description": "高置信匹配直接确认",
-        "hint": "开启后，入群时间与昵称双唯一命中的记录在导入时直接标为已确认；关闭则先标为待确认候选。",
-        "type": "bool",
-        "default": false
-      }
-    }
+    "type": "dict",
+    "invisible": true,
+    "default": {}
   },
   "web_login": {
-    "description": "网页扫码与抓取",
-    "type": "object",
-    "items": {
-      "request_timeout_sec": {
-        "description": "请求超时时间（秒）",
-        "hint": "调用腾讯官机 API 及 QQ 群管理网页接口的单次超时时间。",
-        "type": "int",
-        "default": 15
-      },
-      "qr_poll_timeout_sec": {
-        "description": "二维码有效期上限（秒）",
-        "hint": "后端保留临时扫码会话的最长时间。",
-        "type": "int",
-        "default": 180
-      }
-    }
+    "type": "dict",
+    "invisible": true,
+    "default": {}
   }
 }

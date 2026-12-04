@@ -283,8 +283,8 @@ class OfficialAPIClient:
 
     async def put_menu(self, target: str, menu: dict[str, Any]) -> OfficialAPIResult:
         """Replace global C2C custom menu via ``PUT /v2/menu``."""
-        body = menu if "menu" in menu else {"menu": menu}
-        return await self.request(target, "PUT", "/v2/menu", json_body=body)
+        inner = menu.get("menu") if isinstance(menu.get("menu"), dict) else menu
+        return await self.request(target, "PUT", "/v2/menu", json_body={"menu": inner})
 
     async def list_panels(
         self,
@@ -319,8 +319,10 @@ class OfficialAPIClient:
     ) -> OfficialAPIResult:
         """Update command panel content via ``PUT /v2/panels/{panel_id}``."""
         pid = quote(panel_id.strip(), safe="")
-        body = panel if "panel" in panel else {"panel": panel}
-        return await self.request(target, "PUT", f"/v2/panels/{pid}", json_body=body)
+        inner = panel.get("panel") if isinstance(panel.get("panel"), dict) else panel
+        return await self.request(
+            target, "PUT", f"/v2/panels/{pid}", json_body={"panel": inner}
+        )
 
     async def delete_panel(self, target: str, panel_id: str) -> OfficialAPIResult:
         """Delete a command panel via ``DELETE /v2/panels/{panel_id}``."""

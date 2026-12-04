@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.web import error_response, json_response, request
 
+from .avatar import official_avatar_url
 from .matcher import match_group_members, match_groups_automatically
+from .models import PluginSettings, settings_to_dict
 from .official_client import parse_rfc3339_to_unix
 from .web_qun import WebQunAuthExpiredError, WebQunError
 
@@ -69,6 +73,16 @@ READONLY_DIAGNOSTIC_PROBES: list[dict[str, Any]] = [
         "method": "GET",
         "path": "/v2/groups/{group_openid}/members",
         "needs_group": True,
+        "beta": True,
+    },
+    {
+        "id": "group_member_single",
+        "group": "group",
+        "label": "获取单个群成员信息",
+        "method": "GET",
+        "path": "/v2/groups/{group_openid}/members/{member_openid}",
+        "needs_group": True,
+        "beta": True,
     },
     {
         "id": "group_mute",
@@ -85,6 +99,7 @@ READONLY_DIAGNOSTIC_PROBES: list[dict[str, Any]] = [
         "method": "GET",
         "path": "/v2/groups/{group_openid}/member_blacklist",
         "needs_group": True,
+        "beta": True,
     },
     {
         "id": "group_join_requests",
@@ -100,6 +115,22 @@ READONLY_DIAGNOSTIC_PROBES: list[dict[str, Any]] = [
         "label": "查询入群自动审批策略",
         "method": "GET",
         "path": "/v2/groups/join_approval_strategy",
+        "needs_group": False,
+    },
+    {
+        "id": "web_qinfo_group",
+        "group": "web",
+        "label": "网页群详细资料 (qinfo.clt.qq.com 复用探测)",
+        "method": "GET",
+        "path": "https://qinfo.clt.qq.com/cgi-bin/qun_info/get_group_info_all",
+        "needs_group": True,
+    },
+    {
+        "id": "web_friend_list",
+        "group": "web",
+        "label": "网页好友列表 (qun.qq.com 复用探测)",
+        "method": "POST",
+        "path": "https://qun.qq.com/cgi-bin/qun_mgr/get_friend_list",
         "needs_group": False,
     },
 ]
@@ -191,6 +222,24 @@ class QQOfficialPlusPageAPI:
                 "Export mappings JSON",
             ),
             (
+                "/page/observed",
+                self.page_observed_list,
+                ["GET"],
+                "List observed unmapped openids",
+            ),
+            (
+                "/page/observed/enrich",
+                self.page_observed_enrich,
+                ["POST"],
+                "Enrich observed users via /v2/users/{openid}/info",
+            ),
+            (
+                "/page/observed/avatar-match",
+                self.page_observed_avatar_match,
+                ["POST"],
+                "Auto-match unmapped observed users by avatar similarity",
+            ),
+            (
                 "/page/groups",
                 self.page_groups,
                 ["GET"],
@@ -268,6 +317,12 @@ class QQOfficialPlusPageAPI:
                 ["POST"],
                 "Scrape web members for one or more groups",
             ),
+            (
+                "/page/web/sync-friends",
+                self.page_web_sync_friends,
+                ["POST"],
+                "Scrape admin QQ friend list via qun_mgr/get_friend_list",
+            ),
             ("/page/menu", self.page_menu_get, ["GET"], "Fetch official C2C menu"),
             (
                 "/page/menu/save",
@@ -317,6 +372,18 @@ class QQOfficialPlusPageAPI:
                 ["POST"],
                 "Run official API diagnostics probe",
             ),
+            (
+                "/page/settings",
+                self.page_settings_get,
+                ["GET"],
+                "Get plugin settings",
+            ),
+            (
+                "/page/settings/save",
+                self.page_settings_save,
+                ["POST"],
+                "Save and hot-apply plugin settings",
+            ),
         ]
         for route, handler, methods, description in routes:
             self.plugin.context.register_web_api(
@@ -330,6 +397,15 @@ class QQOfficialPlusPageAPI:
 
     async def page_state(self):
         bots = await self.plugin.resolver.sync_and_list_bots()
+        refreshed_any = False
+        for bot in bots:
+            if bot.online and (not bot.bot_qq or not bot.bot_name):
+                with suppress(Exception):
+                    updated, _ = await self.plugin.refresh_bot_profile(bot.appid)
+                    if updated is not None:
+                        refreshed_any = True
+        if refreshed_any:
+            bots = await self.plugin.resolver.sync_and_list_bots()
         default_appid = bots[0].appid if bots else ""
         return json_response(
             {
@@ -339,14 +415,121 @@ class QQOfficialPlusPageAPI:
                 "bots": [bot.to_dict() for bot in bots],
                 "default_appid": default_appid,
                 "web_session": self.plugin.web_qun.get_session_status(),
-                "settings": {
-                    "llm_inject_mode": self.plugin.settings.llm_inject_mode,
-                    "llm_inject_temp_only": self.plugin.settings.llm_inject_temp_only,
-                    "auto_confirm_exact_join_time": self.plugin.settings.auto_confirm_exact_join_time,
-                    "join_time_tolerance_seconds": self.plugin.settings.join_time_tolerance_seconds,
-                },
+                "settings": settings_to_dict(self.plugin.settings),
             }
         )
+
+    async def _collect_known_sessions(self) -> list[dict[str, str]]:
+        """Collect selectable AstrBot sessions and observed QQ Official groups."""
+        options: list[dict[str, str]] = []
+        seen: set[str] = set()
+        official_platform_ids: set[str] = set()
+        for bot in await self.plugin.store.list_bots():
+            if bot.platform_id:
+                official_platform_ids.add(bot.platform_id)
+
+        # 1. Known AstrBot conversation UMOs + friendly aliases from AstrBot DB.
+        db_getter = getattr(self.plugin.context, "get_db", None)
+        db_helper = db_getter() if callable(db_getter) else None
+        if db_helper is not None:
+            umos: list[str] = []
+            with suppress(Exception):
+                from sqlmodel import col, func, select
+
+                from astrbot.core.db.po import ConversationV3, UmoAlias, UmoSender
+
+                sources = (
+                    select(
+                        col(ConversationV3.umo).label("umo"),
+                        col(ConversationV3.updated_at).label("updated_at"),
+                    )
+                    .union_all(
+                        select(UmoSender.umo, UmoSender.updated_at),
+                        select(UmoAlias.umo, UmoAlias.updated_at),
+                    )
+                    .subquery()
+                )
+                async with db_helper.get_db() as session:
+                    result = await session.execute(
+                        select(sources.c.umo)
+                        .where(sources.c.umo.is_not(None), sources.c.umo != "")
+                        .group_by(sources.c.umo)
+                        .order_by(
+                            func.max(sources.c.updated_at).desc(), sources.c.umo.asc()
+                        )
+                        .limit(300)
+                    )
+                    for row in result.fetchall():
+                        umo = str(row[0] or "").strip()
+                        if umo and not umo.startswith("webui:"):
+                            umos.append(umo)
+
+            # get_umo_aliases returns a list[UmoAlias], not a dict.
+            alias_names: dict[str, str] = {}
+            if umos and hasattr(db_helper, "get_umo_aliases"):
+                with suppress(Exception):
+                    alias_rows = await db_helper.get_umo_aliases(umos)
+                    for alias in alias_rows or []:
+                        a_umo = str(getattr(alias, "umo", "") or "").strip()
+                        u_alias = str(getattr(alias, "user_alias", "") or "").strip()
+                        auto_name = str(getattr(alias, "auto_name", "") or "").strip()
+                        name = u_alias or auto_name
+                        if a_umo and name:
+                            alias_names[a_umo] = name
+
+            # Put QQ Official sessions first while keeping all AstrBot sessions selectable.
+            official_umos = [
+                u
+                for u in umos
+                if u.split(":", 1)[0] in official_platform_ids
+                or "qq_official" in u.lower()
+            ]
+            other_umos = [u for u in umos if u not in set(official_umos)]
+            for umo in [*official_umos, *other_umos]:
+                if umo in seen:
+                    continue
+                seen.add(umo)
+                display = alias_names.get(umo, "")
+                title = f"{display} · {umo}" if display and display != umo else umo
+                options.append({"title": title, "value": umo, "kind": "umo"})
+
+        # 2. Also include observed QQ Official groups (by group_qq / group_openid)
+        #    in case a group has not created a ConversationV3 record yet.
+        for bot in await self.plugin.store.list_bots():
+            for grp in await self.plugin.store.list_groups(bot.appid):
+                label_parts = [grp.group_name or "未命名群"]
+                if grp.group_qq:
+                    label_parts.append(f"群号 {grp.group_qq}")
+                label_parts.append(grp.group_openid)
+                value = grp.group_qq or grp.group_openid
+                if value and value not in seen:
+                    seen.add(value)
+                    options.append(
+                        {
+                            "title": " · ".join(label_parts),
+                            "value": value,
+                            "kind": "group",
+                        }
+                    )
+
+        return options
+
+    async def page_settings_get(self):
+        return json_response(
+            {
+                "settings": settings_to_dict(self.plugin.settings),
+                "defaults": settings_to_dict(PluginSettings()),
+                "known_sessions": await self._collect_known_sessions(),
+            }
+        )
+
+    async def page_settings_save(self):
+        body = await _read_json_body()
+        raw = body.get("settings") if isinstance(body.get("settings"), dict) else body
+        if not isinstance(raw, dict):
+            return error_response("配置内容必须为 JSON 对象", status_code=400)
+        updated = self.plugin.update_settings(raw)
+        return json_response({"settings": settings_to_dict(updated)})
 
     async def page_bot_overview(self):
         appid = str(request.query.get("appid", "")).strip()
@@ -359,19 +542,17 @@ class QQOfficialPlusPageAPI:
 
         live_profile: dict[str, Any] | None = None
         live_guilds: dict[str, Any] | None = None
-        if refresh and live is not None:
-            me_res = await self.plugin.official_client.get_bot_info(appid)
+        need_auto_fill = live is not None and (
+            bot is None or not bot.bot_qq or not bot.bot_name
+        )
+        if (refresh or need_auto_fill) and live is not None:
+            updated_bot, me_res = await self.plugin.refresh_bot_profile(appid)
             live_profile = me_res.to_dict()
-            if me_res.ok and isinstance(me_res.data, dict):
-                username = str(me_res.data.get("username") or "").strip()
-                avatar = str(me_res.data.get("avatar") or "").strip()
-                bot = await self.plugin.store.upsert_bot(
-                    appid,
-                    bot_name=username or None,
-                    bot_avatar=avatar or None,
-                )
-            guilds_res = await self.plugin.official_client.get_bot_guilds(appid)
-            live_guilds = guilds_res.to_dict()
+            if updated_bot is not None:
+                bot = updated_bot
+            if refresh:
+                guilds_res = await self.plugin.official_client.get_bot_guilds(appid)
+                live_guilds = guilds_res.to_dict()
 
         bot_dict = bot.to_dict() if bot else {"appid": appid, "online": False}
         bot_dict["online"] = live is not None
@@ -471,11 +652,14 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         if not appid:
             return error_response("缺少 appid", status_code=400)
-        min_conf = float(body.get("min_confidence", 0.9))
+        default_th = float(self.plugin.settings.auto_confirm_threshold)
+        min_conf = float(body.get("min_confidence", default_th))
         confirmed_count = await self.plugin.store.confirm_high_confidence_candidates(
             appid, min_confidence=min_conf
         )
-        return json_response({"confirmed_count": confirmed_count})
+        return json_response(
+            {"confirmed_count": confirmed_count, "threshold": min_conf}
+        )
 
     async def page_mapping_delete(self):
         body = await _read_json_body()
@@ -538,6 +722,90 @@ class QQOfficialPlusPageAPI:
             }
         )
 
+    async def page_observed_list(self):
+        appid = str(request.query.get("appid", "")).strip()
+        if not appid:
+            return error_response("缺少 appid 参数", status_code=400)
+        keyword = str(request.query.get("keyword", "")).strip()
+        items = await self.plugin.store.list_unmapped_observed_members(
+            appid, keyword=keyword
+        )
+        for item in items:
+            if not item.get("avatar"):
+                item["avatar"] = official_avatar_url(
+                    appid, str(item.get("openid") or "")
+                )
+        stats = await self.plugin.store.get_stats(appid)
+        return json_response({"items": items, "total": len(items), "stats": stats})
+
+    async def page_observed_avatar_match(self):
+        body = await _read_json_body()
+        appid = str(body.get("appid") or "").strip()
+        raw_openids = body.get("openids")
+        force_refresh = bool(body.get("force_refresh", False))
+        if not appid:
+            return error_response("缺少 appid 参数", status_code=400)
+        openids = (
+            [str(o).strip() for o in raw_openids if str(o).strip()]
+            if isinstance(raw_openids, list) and raw_openids
+            else None
+        )
+        result = await self.plugin.auto_match_unmapped_by_avatar(
+            appid, openids=openids, force_refresh=force_refresh
+        )
+        return json_response(result)
+
+    async def page_observed_enrich(self):
+        body = await _read_json_body()
+        appid = str(body.get("appid") or "").strip()
+        group_openid = str(body.get("group_openid") or "").strip()
+        raw_openids = body.get("openids")
+        force = bool(body.get("force", True))
+        if not appid:
+            return error_response("缺少 appid 参数", status_code=400)
+
+        target_openids: list[str] = []
+        if isinstance(raw_openids, list) and raw_openids:
+            target_openids = [str(o).strip() for o in raw_openids if str(o).strip()]
+        elif group_openid:
+            rows = await self.plugin.store.list_observed_members(appid, group_openid)
+            target_openids = [str(r["openid"]) for r in rows if r.get("openid")]
+        else:
+            rows = await self.plugin.store.list_unmapped_observed_members(appid)
+            target_openids = [str(r["openid"]) for r in rows if r.get("openid")]
+
+        enriched = 0
+        no_friend = 0
+        failed = 0
+        details: list[dict[str, Any]] = []
+        # Cap at 30 users per batch and pace requests to stay under 10 QPS.
+        for idx, oid in enumerate(target_openids[:30]):
+            if idx > 0:
+                await asyncio.sleep(0.12)
+            res = await self.plugin.enrich_user_profile(appid, oid, force=force)
+            details.append({"openid": oid, **res})
+            if res.get("ok"):
+                enriched += 1
+            elif res.get("qq_code") == 40184001:
+                no_friend += 1
+            else:
+                failed += 1
+
+        auto_matched = 0
+        if group_openid:
+            auto_matched = await self.plugin.auto_match_group_observed(
+                appid, group_openid
+            )
+        return json_response(
+            {
+                "enriched": enriched,
+                "no_friend": no_friend,
+                "failed": failed,
+                "auto_matched": auto_matched,
+                "details": details,
+            }
+        )
+
     # ---------------------------------------------------- Groups & Matching
 
     async def page_groups(self):
@@ -546,6 +814,8 @@ class QQOfficialPlusPageAPI:
             return error_response("缺少 appid 参数", status_code=400)
         groups = await self.plugin.store.list_groups(appid)
         snapshots = await self.plugin.store.list_web_snapshot_summaries()
+        profiles = await self.plugin.store.list_web_group_profiles()
+        stats = await self.plugin.store.get_stats(appid)
         snap_by_qq = {item["group_qq"]: item for item in snapshots}
 
         enriched_groups: list[dict[str, Any]] = []
@@ -559,14 +829,17 @@ class QQOfficialPlusPageAPI:
                 1 for row in observed if row.get("source") == "official_api"
             )
             snap = snap_by_qq.get(grp.group_qq) if grp.group_qq else None
+            prof = profiles.get(grp.group_qq) if grp.group_qq else None
             item["web_member_count"] = snap["member_count"] if snap else 0
             item["web_synced_at"] = snap["synced_at"] if snap else 0
+            item["web_qinfo_synced"] = bool(prof and prof.get("qinfo_synced_at"))
             enriched_groups.append(item)
 
         return json_response(
             {
                 "groups": enriched_groups,
                 "web_snapshots": snapshots,
+                "web_friend_count": stats.get("web_friends", 0),
                 "web_groups": self.plugin.web_qun.get_cached_group_list(),
                 "web_session": self.plugin.web_qun.get_session_status(),
             }
@@ -604,7 +877,8 @@ class QQOfficialPlusPageAPI:
         body = await _read_json_body()
         appid = str(body.get("appid") or "").strip()
         group_openid = str(body.get("group_openid") or "").strip()
-        fetch_members = bool(body.get("fetch_members", True))
+        # /v2/groups/{group_openid}/members requires closed-beta access; default off.
+        fetch_members = bool(body.get("fetch_members", False))
         if not appid or not group_openid:
             return error_response("缺少 appid 或 group_openid", status_code=400)
 
@@ -615,6 +889,9 @@ class QQOfficialPlusPageAPI:
 
         group_name: str | None = None
         member_count: int | None = None
+        group_finger_memo: str | None = None
+        group_class_text: str | None = None
+        group_tags: list[str] | None = None
         if info_res.ok and isinstance(info_res.data, dict):
             raw_name = str(info_res.data.get("group_name") or "").strip()
             if raw_name:
@@ -627,14 +904,39 @@ class QQOfficialPlusPageAPI:
                     member_count = int(raw_count)
                 except (TypeError, ValueError):
                     member_count = None
+            if "group_finger_memo" in info_res.data:
+                group_finger_memo = str(
+                    info_res.data.get("group_finger_memo") or ""
+                ).strip()
+            if "group_class_text" in info_res.data:
+                group_class_text = str(
+                    info_res.data.get("group_class_text") or ""
+                ).strip()
+            if isinstance(info_res.data.get("group_tags"), list):
+                group_tags = [
+                    str(t).strip()
+                    for t in info_res.data["group_tags"]
+                    if str(t).strip()
+                ]
 
         bot_is_admin = _extract_bot_is_admin(state_res.data) if state_res.ok else None
+        bot_joined_at = (
+            parse_rfc3339_to_unix(
+                state_res.data.get("joined_at") or state_res.data.get("join_time")
+            )
+            if state_res.ok and isinstance(state_res.data, dict)
+            else None
+        )
         updated_group = await self.plugin.store.upsert_group(
             appid,
             group_openid,
             group_name=group_name,
             member_count=member_count,
             bot_is_admin=bot_is_admin,
+            group_finger_memo=group_finger_memo,
+            group_class_text=group_class_text,
+            group_tags=group_tags,
+            bot_joined_at=bot_joined_at,
         )
 
         members_result: dict[str, Any] | None = None
@@ -728,6 +1030,39 @@ class QQOfficialPlusPageAPI:
                 is_admin = (
                     _extract_bot_is_admin(state_res.data) if state_res.ok else None
                 )
+                b_joined = (
+                    parse_rfc3339_to_unix(
+                        state_res.data.get("joined_at")
+                        or state_res.data.get("join_time")
+                    )
+                    if state_res.ok and isinstance(state_res.data, dict)
+                    else None
+                )
+                g_memo = (
+                    str(info_res.data.get("group_finger_memo") or "").strip()
+                    if info_res.ok
+                    and isinstance(info_res.data, dict)
+                    and "group_finger_memo" in info_res.data
+                    else None
+                )
+                g_class = (
+                    str(info_res.data.get("group_class_text") or "").strip()
+                    if info_res.ok
+                    and isinstance(info_res.data, dict)
+                    and "group_class_text" in info_res.data
+                    else None
+                )
+                g_tags = (
+                    [
+                        str(t).strip()
+                        for t in info_res.data["group_tags"]
+                        if str(t).strip()
+                    ]
+                    if info_res.ok
+                    and isinstance(info_res.data, dict)
+                    and isinstance(info_res.data.get("group_tags"), list)
+                    else None
+                )
                 refreshed.append(
                     await self.plugin.store.upsert_group(
                         appid,
@@ -735,6 +1070,10 @@ class QQOfficialPlusPageAPI:
                         group_name=g_name or None,
                         member_count=g_cnt,
                         bot_is_admin=is_admin,
+                        group_finger_memo=g_memo,
+                        group_class_text=g_class,
+                        group_tags=g_tags,
+                        bot_joined_at=b_joined,
                     )
                 )
             groups = refreshed
@@ -749,6 +1088,7 @@ class QQOfficialPlusPageAPI:
                 )
 
         snapshots = await self.plugin.store.list_web_snapshot_summaries()
+        web_profiles_by_group = await self.plugin.store.list_web_group_profiles()
         web_members_by_group: dict[str, list[dict[str, Any]]] = {}
         for snap in snapshots:
             gc = snap["group_qq"]
@@ -762,13 +1102,22 @@ class QQOfficialPlusPageAPI:
                 grp.group_openid
             ] = await self.plugin.store.list_observed_members(appid, grp.group_openid)
 
+        confirmed_records = await self.plugin.store.export_user_mappings(appid)
+        confirmed_qq_by_openid = {
+            rec.openid: rec.qq
+            for rec in confirmed_records
+            if rec.status == "confirmed" and rec.qq
+        }
+
         preview = match_groups_automatically(
             groups,
             web_groups,
             bot_qq=bot.bot_qq if bot else "",
             bot_name=bot.bot_name if bot else "",
             web_members_by_group=web_members_by_group,
+            web_profiles_by_group=web_profiles_by_group,
             observed_by_group=observed_by_group,
+            confirmed_qq_by_openid=confirmed_qq_by_openid,
         )
         return json_response(preview)
 
@@ -805,6 +1154,11 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         group_openid = str(body.get("group_openid") or "").strip()
         group_qq = str(body.get("group_qq") or "").strip()
+        enrich_user_info = bool(body.get("enrich_user_info", False))
+        use_avatar = bool(
+            body.get("use_avatar", self.plugin.settings.enable_avatar_matching)
+        )
+        force_refresh_avatars = bool(body.get("force_refresh_avatars", False))
         if not appid or not group_openid:
             return error_response("缺少 appid 或 group_openid", status_code=400)
         if not group_qq:
@@ -817,17 +1171,58 @@ class QQOfficialPlusPageAPI:
             )
 
         observed = await self.plugin.store.list_observed_members(appid, group_openid)
+        enrich_summary: dict[str, int] | None = None
+        if enrich_user_info and observed:
+            e_ok = 0
+            e_no_friend = 0
+            for idx, row in enumerate(observed[:30]):
+                if idx > 0:
+                    await asyncio.sleep(0.12)
+                res = await self.plugin.enrich_user_profile(
+                    appid, str(row["openid"]), force=True
+                )
+                if res.get("ok"):
+                    e_ok += 1
+                elif res.get("qq_code") == 40184001:
+                    e_no_friend += 1
+            enrich_summary = {"enriched": e_ok, "no_friend": e_no_friend}
+            observed = await self.plugin.store.list_observed_members(
+                appid, group_openid
+            )
+
         web_members = await self.plugin.store.list_web_group_members(group_qq)
         existing = await self.plugin.store.export_user_mappings(appid)
+        avatar_signals: dict[str, dict[str, dict[str, Any]]] | None = None
+        avatar_stats: dict[str, int] | None = None
+        avatar_matcher = getattr(self.plugin, "avatar_matcher", None)
+        if use_avatar and avatar_matcher is not None and observed and web_members:
+            (
+                avatar_signals,
+                avatar_stats,
+            ) = await avatar_matcher.compute_group_avatar_signals(
+                appid,
+                observed,
+                web_members,
+                force_refresh=force_refresh_avatars,
+                max_web_fetch=200,
+            )
         preview = match_group_members(
             observed,
             web_members,
             existing,
             tolerance_seconds=self.plugin.settings.join_time_tolerance_seconds,
-            auto_confirm_exact_join_time=self.plugin.settings.auto_confirm_exact_join_time,
+            speak_time_tolerance_seconds=self.plugin.settings.speak_time_tolerance_seconds,
+            auto_confirm_enabled=self.plugin.settings.auto_confirm_enabled,
+            auto_confirm_threshold=self.plugin.settings.auto_confirm_threshold,
+            avatar_signals=avatar_signals,
+            appid=appid,
         )
         preview["group_openid"] = group_openid
         preview["group_qq"] = group_qq
+        if enrich_summary is not None:
+            preview["enrich_summary"] = enrich_summary
+        if avatar_stats is not None:
+            preview["avatar_stats"] = avatar_stats
         return json_response(preview)
 
     async def page_member_match_apply(self):
@@ -900,14 +1295,29 @@ class QQOfficialPlusPageAPI:
             )
         try:
             groups = await self.plugin.web_qun.fetch_group_list()
+            auto_paired = 0
+            if self.plugin.settings.auto_pair_groups_on_sync:
+                for bot in await self.plugin.store.list_bots():
+                    auto_paired += await self.plugin.auto_pair_high_confidence_groups(
+                        bot.appid
+                    )
             return json_response(
                 {
                     "groups": groups,
+                    "auto_paired": auto_paired,
                     "web_session": self.plugin.web_qun.get_session_status(),
                 }
             )
         except WebQunAuthExpiredError as exc:
-            return error_response(str(exc), status_code=401)
+            # Never return HTTP 401 here: AstrBot Dashboard intercepts 401 as WebUI logout.
+            return error_response(
+                str(exc),
+                status_code=400,
+                data={
+                    "auth_expired": True,
+                    "web_session": self.plugin.web_qun.get_session_status(),
+                },
+            )
         except WebQunError as exc:
             return error_response(str(exc), status_code=502)
 
@@ -921,13 +1331,55 @@ class QQOfficialPlusPageAPI:
         if not group_qqs:
             return error_response("请提供至少一个有效的纯数字群号", status_code=400)
 
+        appid = str(body.get("appid") or "").strip()
+        auto_match = bool(body.get("auto_match", True))
+        cached_group_map = {
+            str(g.get("group_qq") or ""): g
+            for g in self.plugin.web_qun.get_cached_group_list()
+        }
+
         results: list[dict[str, Any]] = []
+        total_auto_matched = 0
         for gc in group_qqs[:30]:
             try:
                 fetched = await self.plugin.web_qun.fetch_group_members(gc)
                 saved = await self.plugin.store.replace_web_group_members(
                     gc, fetched["members"]
                 )
+                g_meta = cached_group_map.get(gc) or {}
+                await self.plugin.store.upsert_web_group_profile(
+                    gc,
+                    group_name=str(g_meta.get("group_name") or "") or None,
+                    owner_qq=str(g_meta.get("owner") or "") or None,
+                    member_count=fetched.get("count"),
+                    max_member_count=fetched.get("max_count"),
+                )
+                # Opportunistically try qinfo.clt.qq.com without breaking qun.qq.com auth.
+                qinfo_res = await self.plugin.web_qun.fetch_group_info_qinfo(gc)
+                if qinfo_res.get("ok") and isinstance(qinfo_res.get("profile"), dict):
+                    prof = qinfo_res["profile"]
+                    await self.plugin.store.upsert_web_group_profile(
+                        gc,
+                        group_name=prof.get("group_name") or None,
+                        owner_qq=prof.get("owner_qq") or None,
+                        member_count=prof.get("member_count"),
+                        max_member_count=prof.get("max_member_count"),
+                        intro=prof.get("intro"),
+                        class_text=prof.get("class_text"),
+                        tags=prof.get("tags"),
+                        create_time=prof.get("create_time"),
+                        qinfo_synced=True,
+                    )
+                matched_cnt = 0
+                if appid and self.plugin.settings.auto_pair_groups_on_sync:
+                    await self.plugin.auto_pair_high_confidence_groups(appid)
+                if appid and auto_match:
+                    paired_gid = await self.plugin.store.resolve_group_openid(appid, gc)
+                    if paired_gid:
+                        matched_cnt = await self.plugin.auto_match_group_observed(
+                            appid, paired_gid
+                        )
+                        total_auto_matched += matched_cnt
                 results.append(
                     {
                         "group_qq": gc,
@@ -935,10 +1387,20 @@ class QQOfficialPlusPageAPI:
                         "count": fetched["count"],
                         "saved": saved,
                         "pages": fetched["pages"],
+                        "auto_matched": matched_cnt,
+                        "qinfo_ok": bool(qinfo_res.get("ok")),
                     }
                 )
             except WebQunAuthExpiredError as exc:
-                return error_response(str(exc), status_code=401)
+                # Never return HTTP 401 here: AstrBot Dashboard intercepts 401 as WebUI logout.
+                return error_response(
+                    str(exc),
+                    status_code=400,
+                    data={
+                        "auth_expired": True,
+                        "web_session": self.plugin.web_qun.get_session_status(),
+                    },
+                )
             except WebQunError as exc:
                 results.append(
                     {
@@ -950,18 +1412,43 @@ class QQOfficialPlusPageAPI:
         return json_response(
             {
                 "results": results,
+                "auto_matched": total_auto_matched,
                 "web_session": self.plugin.web_qun.get_session_status(),
             }
         )
 
+    async def page_web_sync_friends(self):
+        try:
+            friends = await self.plugin.web_qun.fetch_friend_list()
+            saved = await self.plugin.store.replace_web_friends(friends)
+            return json_response(
+                {
+                    "saved": saved,
+                    "web_session": self.plugin.web_qun.get_session_status(),
+                }
+            )
+        except WebQunAuthExpiredError as exc:
+            return error_response(
+                str(exc),
+                status_code=400,
+                data={
+                    "auth_expired": True,
+                    "web_session": self.plugin.web_qun.get_session_status(),
+                },
+            )
+        except WebQunError as exc:
+            return error_response(str(exc), status_code=502)
+
     # ------------------------------------------------------- Menu & Panels
+    # Wrap OfficialAPIResult under {"result": ...} because AstrBot's
+    # PluginViewFrame unwraps any top-level "data" key on bridge responses.
 
     async def page_menu_get(self):
         appid = str(request.query.get("appid", "")).strip()
         if not appid:
             return error_response("缺少 appid", status_code=400)
         res = await self.plugin.official_client.get_menu(appid)
-        return json_response(res.to_dict())
+        return json_response({"result": res.to_dict()})
 
     async def page_menu_save(self):
         body = await _read_json_body()
@@ -970,7 +1457,7 @@ class QQOfficialPlusPageAPI:
         if not appid or not isinstance(menu, dict):
             return error_response("缺少 appid 或合法的 menu JSON 对象", status_code=400)
         res = await self.plugin.official_client.put_menu(appid, menu)
-        return json_response(res.to_dict())
+        return json_response({"result": res.to_dict()})
 
     async def page_panels_list(self):
         appid = str(request.query.get("appid", "")).strip()
@@ -982,7 +1469,7 @@ class QQOfficialPlusPageAPI:
         res = await self.plugin.official_client.list_panels(
             appid, scope=scope, cursor=cursor, limit=limit
         )
-        return json_response(res.to_dict())
+        return json_response({"result": res.to_dict()})
 
     async def page_panel_create(self):
         body = await _read_json_body()
@@ -991,7 +1478,7 @@ class QQOfficialPlusPageAPI:
         if not appid or not isinstance(payload, dict):
             return error_response("缺少 appid 或 payload", status_code=400)
         res = await self.plugin.official_client.create_panel(appid, payload)
-        return json_response(res.to_dict())
+        return json_response({"result": res.to_dict()})
 
     async def page_panel_update(self):
         body = await _read_json_body()
@@ -1001,7 +1488,7 @@ class QQOfficialPlusPageAPI:
         if not appid or not panel_id or not isinstance(panel, dict):
             return error_response("缺少 appid、panel_id 或 panel", status_code=400)
         res = await self.plugin.official_client.update_panel(appid, panel_id, panel)
-        return json_response(res.to_dict())
+        return json_response({"result": res.to_dict()})
 
     async def page_panel_delete(self):
         body = await _read_json_body()
@@ -1010,7 +1497,7 @@ class QQOfficialPlusPageAPI:
         if not appid or not panel_id:
             return error_response("缺少 appid 或 panel_id", status_code=400)
         res = await self.plugin.official_client.delete_panel(appid, panel_id)
-        return json_response(res.to_dict())
+        return json_response({"result": res.to_dict()})
 
     async def page_panel_target(self):
         body = await _read_json_body()
@@ -1030,7 +1517,7 @@ class QQOfficialPlusPageAPI:
             user_openids=user_openids if isinstance(user_openids, list) else None,
             group_openids=group_openids if isinstance(group_openids, list) else None,
         )
-        return json_response(res.to_dict())
+        return json_response({"result": res.to_dict()})
 
     # --------------------------------------------------------- Diagnostics
 
@@ -1086,6 +1573,28 @@ class QQOfficialPlusPageAPI:
                 res = await self.plugin.official_client.get_group_members(
                     appid, group_openid, fetch_all=False
                 )
+            elif pid == "group_member_single":
+                observed = await self.plugin.store.list_observed_members(
+                    appid, group_openid
+                )
+                target_mid = str(
+                    body.get("member_openid")
+                    or (observed[0]["openid"] if observed else "")
+                ).strip()
+                if not target_mid:
+                    results.append(
+                        {
+                            "id": pid,
+                            "label": probe["label"],
+                            "path": probe["path"],
+                            "skipped": True,
+                            "reason": "该群暂无已观察成员 openid，无法测试单成员查询",
+                        }
+                    )
+                    continue
+                res = await self.plugin.official_client.get_group_member(
+                    appid, group_openid, target_mid
+                )
             elif pid == "group_mute":
                 res = await self.plugin.official_client.get_group_mute_setting(
                     appid, group_openid
@@ -1100,6 +1609,73 @@ class QQOfficialPlusPageAPI:
                 )
             elif pid == "join_strategies":
                 res = await self.plugin.official_client.list_join_strategies(appid)
+            elif pid == "web_qinfo_group":
+                paired_qq = (
+                    await self.plugin.store.resolve_group_qq(appid, group_openid)
+                ) or ""
+                if not paired_qq:
+                    results.append(
+                        {
+                            "id": pid,
+                            "label": probe["label"],
+                            "path": probe["path"],
+                            "skipped": True,
+                            "reason": "目标群尚未配对真实 QQ 群号，无法探测 qinfo.clt.qq.com",
+                        }
+                    )
+                    continue
+                qres = await self.plugin.web_qun.fetch_group_info_qinfo(paired_qq)
+                results.append(
+                    {
+                        "id": pid,
+                        "label": probe["label"],
+                        "path": f"{probe['path']}?gc={paired_qq}",
+                        "skipped": False,
+                        "ok": bool(qres.get("ok")),
+                        "code": str(qres.get("code") or "error"),
+                        "message": str(qres.get("message") or ""),
+                        "http_status": qres.get("http_status"),
+                        "qq_code": qres.get("raw_ec"),
+                        "trace_id": None,
+                        "data": qres.get("profile") or qres.get("raw"),
+                    }
+                )
+                continue
+            elif pid == "web_friend_list":
+                try:
+                    friends = await self.plugin.web_qun.fetch_friend_list()
+                    results.append(
+                        {
+                            "id": pid,
+                            "label": probe["label"],
+                            "path": probe["path"],
+                            "skipped": False,
+                            "ok": True,
+                            "code": "ok",
+                            "message": f"成功拉取 {len(friends)} 位网页 QQ 好友",
+                            "http_status": 200,
+                            "qq_code": 0,
+                            "trace_id": None,
+                            "data": {"count": len(friends), "sample": friends[:5]},
+                        }
+                    )
+                except WebQunError as exc:
+                    results.append(
+                        {
+                            "id": pid,
+                            "label": probe["label"],
+                            "path": probe["path"],
+                            "skipped": False,
+                            "ok": False,
+                            "code": "web_error",
+                            "message": str(exc),
+                            "http_status": None,
+                            "qq_code": None,
+                            "trace_id": None,
+                            "data": None,
+                        }
+                    )
+                continue
             else:
                 continue
 

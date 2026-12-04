@@ -62,20 +62,24 @@ async def inject_verified_qq_into_llm_request(
 
     is_group = event.get_message_type() == MessageType.GROUP_MESSAGE
     group_openid = str(event.get_group_id() or "").strip() if is_group else ""
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
     group_qq: str | None = None
+    scope_keys: set[str] = set()
+    if umo:
+        scope_keys.add(umo)
     if group_openid:
         group_qq = await store.resolve_group_qq(appid, group_openid)
-        group_keys = {group_openid}
+        scope_keys.add(group_openid)
         if group_qq:
-            group_keys.add(group_qq)
-        if settings.llm_inject_group_whitelist and not (
-            group_keys & set(settings.llm_inject_group_whitelist)
-        ):
-            return
-        if settings.llm_inject_group_blacklist and (
-            group_keys & set(settings.llm_inject_group_blacklist)
-        ):
-            return
+            scope_keys.add(group_qq)
+    if settings.llm_inject_group_whitelist and not (
+        scope_keys & set(settings.llm_inject_group_whitelist)
+    ):
+        return
+    if settings.llm_inject_group_blacklist and (
+        scope_keys & set(settings.llm_inject_group_blacklist)
+    ):
+        return
 
     sender_openid = str(event.get_sender_id() or "").strip()
     sender_qq = (

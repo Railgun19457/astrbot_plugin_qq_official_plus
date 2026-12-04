@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -30,6 +31,10 @@ CREATE TABLE IF NOT EXISTS group_mappings (
     group_name TEXT NOT NULL DEFAULT '',
     member_count INTEGER,
     bot_is_admin INTEGER,
+    group_finger_memo TEXT NOT NULL DEFAULT '',
+    group_class_text TEXT NOT NULL DEFAULT '',
+    group_tags TEXT NOT NULL DEFAULT '[]',
+    bot_joined_at INTEGER,
     source TEXT NOT NULL DEFAULT 'event',
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0,
@@ -79,6 +84,7 @@ CREATE TABLE IF NOT EXISTS observed_members (
     username TEXT NOT NULL DEFAULT '',
     member_nickname TEXT NOT NULL DEFAULT '',
     member_role TEXT NOT NULL DEFAULT '',
+    avatar TEXT NOT NULL DEFAULT '',
     joined_at INTEGER,
     source TEXT NOT NULL DEFAULT 'event',
     last_seen_at INTEGER NOT NULL DEFAULT 0,
@@ -87,6 +93,37 @@ CREATE TABLE IF NOT EXISTS observed_members (
 
 CREATE INDEX IF NOT EXISTS idx_observed_members_openid
     ON observed_members (appid, openid);
+
+CREATE TABLE IF NOT EXISTS avatar_fingerprints (
+    cache_key TEXT PRIMARY KEY,
+    dhash TEXT NOT NULL,
+    rgb16 BLOB NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT '',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    fetched_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS web_group_profiles (
+    group_qq TEXT PRIMARY KEY,
+    group_name TEXT NOT NULL DEFAULT '',
+    owner_qq TEXT NOT NULL DEFAULT '',
+    member_count INTEGER,
+    max_member_count INTEGER,
+    intro TEXT NOT NULL DEFAULT '',
+    class_text TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '[]',
+    create_time INTEGER,
+    qinfo_synced_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS web_friends (
+    uin TEXT PRIMARY KEY,
+    nick TEXT NOT NULL DEFAULT '',
+    remark TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    synced_at INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -113,6 +150,31 @@ class MappingStore:
             await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA synchronous=NORMAL;")
             await conn.executescript(SCHEMA_SQL)
+            # Lightweight schema migrations for existing databases.
+            async with conn.execute("PRAGMA table_info(observed_members)") as cur:
+                obs_cols = {row["name"] for row in await cur.fetchall()}
+            if "avatar" not in obs_cols:
+                await conn.execute(
+                    "ALTER TABLE observed_members ADD COLUMN avatar TEXT NOT NULL DEFAULT ''"
+                )
+            async with conn.execute("PRAGMA table_info(group_mappings)") as cur:
+                grp_cols = {row["name"] for row in await cur.fetchall()}
+            if "group_finger_memo" not in grp_cols:
+                await conn.execute(
+                    "ALTER TABLE group_mappings ADD COLUMN group_finger_memo TEXT NOT NULL DEFAULT ''"
+                )
+            if "group_class_text" not in grp_cols:
+                await conn.execute(
+                    "ALTER TABLE group_mappings ADD COLUMN group_class_text TEXT NOT NULL DEFAULT ''"
+                )
+            if "group_tags" not in grp_cols:
+                await conn.execute(
+                    "ALTER TABLE group_mappings ADD COLUMN group_tags TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "bot_joined_at" not in grp_cols:
+                await conn.execute(
+                    "ALTER TABLE group_mappings ADD COLUMN bot_joined_at INTEGER"
+                )
             await conn.commit()
             self._conn = conn
 
@@ -284,6 +346,10 @@ class MappingStore:
         group_name: str | None = None,
         member_count: int | None = None,
         bot_is_admin: bool | None = None,
+        group_finger_memo: str | None = None,
+        group_class_text: str | None = None,
+        group_tags: Sequence[str] | None = None,
+        bot_joined_at: int | None = None,
         source: str | None = None,
         touch_seen: bool = False,
     ) -> GroupMappingRecord:
@@ -296,6 +362,10 @@ class MappingStore:
             group_name: Optional group display name.
             member_count: Optional member count from official group info API.
             bot_is_admin: Optional admin status from official bot_state API.
+            group_finger_memo: Optional group description from official ``/info``.
+            group_class_text: Optional group category text from official ``/info``.
+            group_tags: Optional group tag list from official ``/info``.
+            bot_joined_at: Optional Unix timestamp when bot joined this group.
             source: Origin label such as ``event``, ``manual``, or ``auto_match``.
             touch_seen: Whether to refresh ``last_seen_at`` to now.
 
@@ -326,6 +396,26 @@ class MappingStore:
                 if bot_is_admin is not None
                 else (existing.bot_is_admin if existing else None)
             )
+            next_memo = (
+                group_finger_memo.strip()
+                if group_finger_memo is not None
+                else (existing.group_finger_memo if existing else "")
+            )
+            next_class = (
+                group_class_text.strip()
+                if group_class_text is not None
+                else (existing.group_class_text if existing else "")
+            )
+            next_tags = (
+                [str(t).strip() for t in group_tags if str(t).strip()]
+                if group_tags is not None
+                else (list(existing.group_tags) if existing else [])
+            )
+            next_bot_joined = (
+                int(bot_joined_at)
+                if bot_joined_at is not None
+                else (existing.bot_joined_at if existing else None)
+            )
             next_source = (
                 source
                 if source is not None
@@ -335,17 +425,23 @@ class MappingStore:
                 now if touch_seen else (existing.last_seen_at if existing else now)
             )
             admin_int = None if next_admin is None else (1 if next_admin else 0)
+            tags_json = json.dumps(next_tags, ensure_ascii=False)
             await db.execute(
                 """
                 INSERT INTO group_mappings
                     (appid, group_openid, group_qq, group_name, member_count,
-                     bot_is_admin, source, last_seen_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     bot_is_admin, group_finger_memo, group_class_text, group_tags,
+                     bot_joined_at, source, last_seen_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(appid, group_openid) DO UPDATE SET
                     group_qq = excluded.group_qq,
                     group_name = excluded.group_name,
                     member_count = excluded.member_count,
                     bot_is_admin = excluded.bot_is_admin,
+                    group_finger_memo = excluded.group_finger_memo,
+                    group_class_text = excluded.group_class_text,
+                    group_tags = excluded.group_tags,
+                    bot_joined_at = excluded.bot_joined_at,
                     source = excluded.source,
                     last_seen_at = excluded.last_seen_at,
                     updated_at = excluded.updated_at
@@ -357,6 +453,10 @@ class MappingStore:
                     next_name,
                     next_count,
                     admin_int,
+                    next_memo,
+                    next_class,
+                    tags_json,
+                    next_bot_joined,
                     next_source,
                     next_seen,
                     now,
@@ -370,6 +470,10 @@ class MappingStore:
                 group_name=next_name,
                 member_count=next_count,
                 bot_is_admin=next_admin,
+                group_finger_memo=next_memo,
+                group_class_text=next_class,
+                group_tags=next_tags,
+                bot_joined_at=next_bot_joined,
                 source=next_source,
                 last_seen_at=next_seen,
                 updated_at=now,
@@ -483,7 +587,18 @@ class MappingStore:
 
     @staticmethod
     def _row_to_group(row: aiosqlite.Row) -> GroupMappingRecord:
+        row_keys = set(row.keys())
         raw_admin = row["bot_is_admin"]
+        raw_tags = row["group_tags"] if "group_tags" in row_keys else "[]"
+        try:
+            parsed_tags = json.loads(raw_tags or "[]")
+            tags = (
+                [str(t).strip() for t in parsed_tags if str(t).strip()]
+                if isinstance(parsed_tags, list)
+                else []
+            )
+        except ValueError:
+            tags = []
         return GroupMappingRecord(
             appid=row["appid"],
             group_openid=row["group_openid"],
@@ -491,6 +606,14 @@ class MappingStore:
             group_name=row["group_name"],
             member_count=row["member_count"],
             bot_is_admin=None if raw_admin is None else bool(raw_admin),
+            group_finger_memo=row["group_finger_memo"]
+            if "group_finger_memo" in row_keys
+            else "",
+            group_class_text=row["group_class_text"]
+            if "group_class_text" in row_keys
+            else "",
+            group_tags=tags,
+            bot_joined_at=row["bot_joined_at"] if "bot_joined_at" in row_keys else None,
             source=row["source"],
             last_seen_at=row["last_seen_at"],
             updated_at=row["updated_at"],
@@ -646,7 +769,7 @@ class MappingStore:
             return await self._fetch_mapping_unlocked(db, appid, openid.strip())
 
     async def confirm_high_confidence_candidates(
-        self, appid: str, *, min_confidence: float = 0.9
+        self, appid: str, *, min_confidence: float = 0.80
     ) -> int:
         """Batch-confirm candidate mappings whose confidence meets the threshold.
 
@@ -887,12 +1010,27 @@ class MappingStore:
             "SELECT COUNT(DISTINCT group_qq) AS web_groups FROM web_group_members"
         ) as cur:
             w_row = await cur.fetchone()
+        async with db.execute(
+            """
+            SELECT COUNT(DISTINCT om.openid) AS unmapped_observed
+            FROM observed_members om
+            LEFT JOIN user_mappings um
+                ON om.appid = um.appid AND om.openid = um.openid
+            WHERE om.appid = ? AND um.openid IS NULL
+            """,
+            (appid,),
+        ) as cur:
+            o_row = await cur.fetchone()
+        async with db.execute("SELECT COUNT(*) AS cnt FROM web_friends") as cur:
+            f_row = await cur.fetchone()
         return {
             "confirmed_mappings": int((u_row["confirmed"] if u_row else 0) or 0),
             "candidate_mappings": int((u_row["candidate"] if u_row else 0) or 0),
             "total_groups": int((g_row["total_groups"] if g_row else 0) or 0),
             "paired_groups": int((g_row["paired_groups"] if g_row else 0) or 0),
             "web_synced_groups": int((w_row["web_groups"] if w_row else 0) or 0),
+            "web_friends": int((f_row["cnt"] if f_row else 0) or 0),
+            "unmapped_observed": int((o_row["unmapped_observed"] if o_row else 0) or 0),
         }
 
     async def _fetch_mapping_unlocked(
@@ -986,6 +1124,104 @@ class MappingStore:
             rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
+    async def list_all_web_group_members(self) -> list[dict[str, Any]]:
+        """Load deduplicated cached web member records across all synced QQ groups.
+
+        Returns:
+            Deduplicated list of web member dictionaries keyed by ``uin``.
+        """
+        db = await self._db()
+        async with db.execute(
+            "SELECT * FROM web_group_members ORDER BY synced_at DESC"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        seen: set[str] = set()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            uin = str(row["uin"])
+            if uin in seen:
+                continue
+            seen.add(uin)
+            result.append(dict(row))
+        return result
+
+    async def get_avatar_fingerprints(
+        self, cache_keys: Sequence[str], *, max_age_sec: int = 86400
+    ) -> dict[str, dict[str, Any]]:
+        """Load non-expired cached avatar fingerprints by key.
+
+        Args:
+            cache_keys: Keys such as ``oid:{appid}:{openid}`` or ``qq:{uin}``.
+            max_age_sec: Maximum age in seconds before a cached fingerprint expires.
+
+        Returns:
+            Mapping of ``cache_key -> row dict``.
+        """
+        keys = [str(k).strip() for k in cache_keys if str(k).strip()]
+        if not keys:
+            return {}
+        db = await self._db()
+        cutoff = _now_ts() - max(0, int(max_age_sec))
+        result: dict[str, dict[str, Any]] = {}
+        # Chunk IN queries to stay well below SQLite's variable limit.
+        for start in range(0, len(keys), 400):
+            chunk = keys[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            async with db.execute(
+                f"""
+                SELECT * FROM avatar_fingerprints
+                WHERE fetched_at >= ? AND cache_key IN ({placeholders})
+                """,
+                (cutoff, *chunk),
+            ) as cursor:
+                rows = await cursor.fetchall()
+            for row in rows:
+                result[str(row["cache_key"])] = dict(row)
+        return result
+
+    async def upsert_avatar_fingerprints(self, items: Sequence[dict[str, Any]]) -> int:
+        """Persist computed avatar fingerprints into SQLite cache.
+
+        Args:
+            items: Sequence of fingerprint dicts with ``cache_key``, ``dhash``,
+                ``rgb16``, ``sha256``, ``is_default``, and ``fetched_at``.
+
+        Returns:
+            Number of rows written.
+        """
+        rows = [
+            (
+                str(item["cache_key"]),
+                str(item["dhash"]),
+                bytes(item["rgb16"]),
+                str(item.get("sha256") or ""),
+                1 if item.get("is_default") else 0,
+                int(item.get("fetched_at") or _now_ts()),
+            )
+            for item in items
+            if item.get("cache_key")
+        ]
+        if not rows:
+            return 0
+        db = await self._db()
+        async with self._lock:
+            await db.executemany(
+                """
+                INSERT INTO avatar_fingerprints
+                    (cache_key, dhash, rgb16, sha256, is_default, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    dhash = excluded.dhash,
+                    rgb16 = excluded.rgb16,
+                    sha256 = excluded.sha256,
+                    is_default = excluded.is_default,
+                    fetched_at = excluded.fetched_at
+                """,
+                rows,
+            )
+            await db.commit()
+        return len(rows)
+
     async def list_web_snapshot_summaries(self) -> list[dict[str, Any]]:
         """Summarize all numeric QQ groups that have a cached web member snapshot.
 
@@ -1003,6 +1239,204 @@ class MappingStore:
         ) as cursor:
             rows = await cursor.fetchall()
         return [dict(row) for row in rows]
+
+    async def upsert_web_group_profile(
+        self,
+        group_qq: str,
+        *,
+        group_name: str | None = None,
+        owner_qq: str | None = None,
+        member_count: int | None = None,
+        max_member_count: int | None = None,
+        intro: str | None = None,
+        class_text: str | None = None,
+        tags: Sequence[str] | None = None,
+        create_time: int | None = None,
+        qinfo_synced: bool = False,
+    ) -> None:
+        """Persist rich web-side metadata for one numeric QQ group.
+
+        Args:
+            group_qq: Numeric QQ group number.
+            group_name: Optional group name.
+            owner_qq: Optional owner QQ number.
+            member_count: Optional member count.
+            max_member_count: Optional max capacity.
+            intro: Optional group introduction (from ``qinfo.clt.qq.com``).
+            class_text: Optional group category text.
+            tags: Optional group tags list.
+            create_time: Optional group creation Unix timestamp.
+            qinfo_synced: Whether this update came from ``qinfo.clt.qq.com``.
+        """
+        clean_gc = str(group_qq or "").strip()
+        if not clean_gc:
+            return
+        db = await self._db()
+        now = _now_ts()
+        async with self._lock:
+            async with db.execute(
+                "SELECT * FROM web_group_profiles WHERE group_qq = ?", (clean_gc,)
+            ) as cur:
+                existing = await cur.fetchone()
+            next_name = (
+                group_name.strip()
+                if group_name is not None and group_name.strip()
+                else (existing["group_name"] if existing else "")
+            )
+            next_owner = (
+                owner_qq.strip()
+                if owner_qq is not None and owner_qq.strip()
+                else (existing["owner_qq"] if existing else "")
+            )
+            next_count = (
+                member_count
+                if member_count is not None
+                else (existing["member_count"] if existing else None)
+            )
+            next_max = (
+                max_member_count
+                if max_member_count is not None
+                else (existing["max_member_count"] if existing else None)
+            )
+            next_intro = (
+                intro.strip()
+                if intro is not None
+                else (existing["intro"] if existing else "")
+            )
+            next_class = (
+                class_text.strip()
+                if class_text is not None
+                else (existing["class_text"] if existing else "")
+            )
+            if tags is not None:
+                next_tags_json = json.dumps(
+                    [str(t).strip() for t in tags if str(t).strip()],
+                    ensure_ascii=False,
+                )
+            else:
+                next_tags_json = existing["tags"] if existing else "[]"
+            next_create = (
+                create_time
+                if create_time is not None
+                else (existing["create_time"] if existing else None)
+            )
+            next_qinfo_at = (
+                now
+                if qinfo_synced
+                else (int(existing["qinfo_synced_at"]) if existing else 0)
+            )
+            await db.execute(
+                """
+                INSERT INTO web_group_profiles
+                    (group_qq, group_name, owner_qq, member_count, max_member_count,
+                     intro, class_text, tags, create_time, qinfo_synced_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_qq) DO UPDATE SET
+                    group_name = excluded.group_name,
+                    owner_qq = excluded.owner_qq,
+                    member_count = excluded.member_count,
+                    max_member_count = excluded.max_member_count,
+                    intro = excluded.intro,
+                    class_text = excluded.class_text,
+                    tags = excluded.tags,
+                    create_time = excluded.create_time,
+                    qinfo_synced_at = excluded.qinfo_synced_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_gc,
+                    next_name,
+                    next_owner,
+                    next_count,
+                    next_max,
+                    next_intro,
+                    next_class,
+                    next_tags_json,
+                    next_create,
+                    next_qinfo_at,
+                    now,
+                ),
+            )
+            await db.commit()
+
+    async def list_web_group_profiles(self) -> dict[str, dict[str, Any]]:
+        """Load all cached web group metadata keyed by ``group_qq``.
+
+        Returns:
+            Mapping of ``group_qq -> profile dict`` (with decoded ``tags`` list).
+        """
+        db = await self._db()
+        async with db.execute("SELECT * FROM web_group_profiles") as cursor:
+            rows = await cursor.fetchall()
+        profiles: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            item = dict(row)
+            try:
+                parsed = json.loads(item.get("tags") or "[]")
+                item["tags"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                item["tags"] = []
+            profiles[str(item["group_qq"])] = item
+        return profiles
+
+    async def replace_web_friends(self, friends: Sequence[dict[str, Any]]) -> int:
+        """Replace cached QQ friend list scraped from ``qun_mgr/get_friend_list``.
+
+        Args:
+            friends: List of friend dicts with ``uin``, ``nick``, ``remark``, ``category``.
+
+        Returns:
+            Number of rows written.
+        """
+        db = await self._db()
+        now = _now_ts()
+        rows = [
+            (
+                str(item.get("uin") or "").strip(),
+                str(item.get("nick") or "").strip(),
+                str(item.get("remark") or "").strip(),
+                str(item.get("category") or "").strip(),
+                now,
+            )
+            for item in friends
+            if str(item.get("uin") or "").strip().isdigit()
+        ]
+        async with self._lock:
+            await db.execute("DELETE FROM web_friends")
+            if rows:
+                await db.executemany(
+                    """
+                    INSERT INTO web_friends (uin, nick, remark, category, synced_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            await db.commit()
+        return len(rows)
+
+    async def list_web_friends(self) -> list[dict[str, Any]]:
+        """Return cached QQ friends formatted compatibly with web member dicts.
+
+        Returns:
+            List of dicts with ``uin``, ``nick``, ``card`` (remark), ``role``, ``join_time``.
+        """
+        db = await self._db()
+        async with db.execute(
+            "SELECT * FROM web_friends ORDER BY synced_at DESC, uin ASC"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            {
+                "uin": str(row["uin"]),
+                "nick": str(row["nick"] or ""),
+                "card": str(row["remark"] or ""),
+                "category": str(row["category"] or ""),
+                "role": 2,
+                "join_time": 0,
+                "last_speak_time": 0,
+            }
+            for row in rows
+        ]
 
     async def upsert_observed_members(
         self,
@@ -1047,21 +1481,27 @@ class MappingStore:
                 username = str(item.get("username") or "").strip()
                 member_nickname = str(item.get("member_nickname") or "").strip()
                 member_role = str(item.get("member_role") or "").strip()
+                avatar = str(item.get("avatar") or "").strip()
                 joined_at = item.get("joined_at")
                 joined_int = int(joined_at) if joined_at is not None else None
+                raw_seen = item.get("last_seen_at")
+                seen_int = (
+                    int(raw_seen) if raw_seen is not None and int(raw_seen) > 0 else now
+                )
                 await db.execute(
                     """
                     INSERT INTO observed_members
                         (appid, group_openid, openid, username, member_nickname,
-                         member_role, joined_at, source, last_seen_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         member_role, avatar, joined_at, source, last_seen_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(appid, group_openid, openid) DO UPDATE SET
                         username = CASE WHEN excluded.username != '' THEN excluded.username ELSE observed_members.username END,
                         member_nickname = CASE WHEN excluded.member_nickname != '' THEN excluded.member_nickname ELSE observed_members.member_nickname END,
                         member_role = CASE WHEN excluded.member_role != '' THEN excluded.member_role ELSE observed_members.member_role END,
+                        avatar = CASE WHEN excluded.avatar != '' THEN excluded.avatar ELSE observed_members.avatar END,
                         joined_at = COALESCE(excluded.joined_at, observed_members.joined_at),
                         source = CASE WHEN excluded.source = 'official_api' THEN 'official_api' ELSE observed_members.source END,
-                        last_seen_at = excluded.last_seen_at
+                        last_seen_at = MAX(observed_members.last_seen_at, excluded.last_seen_at)
                     """,
                     (
                         appid,
@@ -1070,14 +1510,102 @@ class MappingStore:
                         username,
                         member_nickname,
                         member_role,
+                        avatar,
                         joined_int,
                         source,
-                        now,
+                        seen_int,
                     ),
                 )
                 count += 1
             await db.commit()
         return count
+
+    async def update_observed_user_profile(
+        self,
+        appid: str,
+        openid: str,
+        *,
+        username: str = "",
+        avatar: str = "",
+    ) -> int:
+        """Update username and avatar across all observed rows for one OpenID.
+
+        Args:
+            appid: Official Bot AppID.
+            openid: Target user OpenID.
+            username: Official QQ username from ``/v2/users/{user_openid}/info``.
+            avatar: Official avatar URL.
+
+        Returns:
+            Number of updated rows.
+        """
+        clean_oid = openid.strip()
+        clean_user = username.strip()
+        clean_avatar = avatar.strip()
+        if not clean_oid or (not clean_user and not clean_avatar):
+            return 0
+        db = await self._db()
+        async with self._lock:
+            cur = await db.execute(
+                """
+                UPDATE observed_members
+                SET username = CASE WHEN ? != '' THEN ? ELSE username END,
+                    avatar = CASE WHEN ? != '' THEN ? ELSE avatar END
+                WHERE appid = ? AND openid = ?
+                """,
+                (clean_user, clean_user, clean_avatar, clean_avatar, appid, clean_oid),
+            )
+            await db.commit()
+            return cur.rowcount
+
+    async def list_unmapped_observed_members(
+        self, appid: str, *, keyword: str = ""
+    ) -> list[dict[str, Any]]:
+        """List observed OpenIDs for one AppID that do not yet exist in ``user_mappings``.
+
+        Args:
+            appid: Official Bot AppID.
+            keyword: Optional substring matched against openid, username, card, or group name.
+
+        Returns:
+            Deduplicated list of observed user dicts ordered by ``last_seen_at`` desc.
+        """
+        db = await self._db()
+        clauses = ["om.appid = ?", "um.openid IS NULL"]
+        params: list[Any] = [appid]
+        kw = keyword.strip()
+        if kw:
+            like = f"%{kw}%"
+            clauses.append(
+                "(om.openid LIKE ? OR om.username LIKE ? OR om.member_nickname LIKE ? OR COALESCE(gm.group_name, '') LIKE ?)"
+            )
+            params.extend([like, like, like, like])
+        where = " AND ".join(clauses)
+        async with db.execute(
+            f"""
+            SELECT om.*, COALESCE(gm.group_name, '') AS group_name,
+                   COALESCE(gm.group_qq, '') AS group_qq
+            FROM observed_members om
+            LEFT JOIN user_mappings um
+                ON om.appid = um.appid AND om.openid = um.openid
+            LEFT JOIN group_mappings gm
+                ON om.appid = gm.appid AND om.group_openid = gm.group_openid
+            WHERE {where}
+            ORDER BY om.last_seen_at DESC
+            """,
+            params,
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+        seen: set[str] = set()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            oid = str(row["openid"])
+            if oid in seen:
+                continue
+            seen.add(oid)
+            result.append(dict(row))
+        return result
 
     async def list_observed_members(
         self, appid: str, group_openid: str

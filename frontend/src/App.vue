@@ -22,35 +22,25 @@
           </div>
 
           <div class="page-topbar__right">
-            <div v-if="botOptions.length > 0" class="bot-picker">
-              <span
-                class="status-dot"
-                :class="currentBot?.online ? 'status-dot--ok' : 'status-dot--err'"
-              />
-              <select
-                v-model="selectedAppid"
-                class="bot-picker__select"
-                aria-label="选择官机"
-              >
-                <option
-                  v-for="option in botOptions"
-                  :key="option.value"
-                  :value="option.value"
-                >
-                  {{ option.title }}
-                </option>
-              </select>
-              <svg class="bot-picker__chevron" viewBox="0 0 16 16" aria-hidden="true">
-                <path
-                  d="M4.2 6.2 8 10l3.8-3.8"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
+            <v-select
+              v-if="botOptions.length > 0"
+              v-model="selectedAppid"
+              :items="botOptions"
+              item-title="title"
+              item-value="value"
+              aria-label="选择官机"
+              density="compact"
+              variant="outlined"
+              hide-details
+              class="topbar-bot-select"
+            >
+              <template #prepend-inner>
+                <span
+                  class="status-dot mr-1"
+                  :class="currentBot?.online ? 'status-dot--ok' : 'status-dot--err'"
                 />
-              </svg>
-            </div>
+              </template>
+            </v-select>
 
             <span v-if="currentBot" class="status-pill status-pill--muted mono">
               AppID {{ currentBot.appid }}
@@ -104,6 +94,13 @@
         <div v-if="initialLoading && !pluginState" class="loading-wrap">
           <v-progress-circular indeterminate color="primary" />
         </div>
+
+        <SettingsView
+          v-else-if="tab === 'settings'"
+          :refresh-key="refreshKey"
+          @toast="notify"
+          @settings-saved="loadState"
+        />
 
         <template v-else-if="selectedAppid">
           <MappingsView
@@ -160,6 +157,7 @@ import MappingsView from "./views/MappingsView.vue";
 import GroupsSyncView from "./views/GroupsSyncView.vue";
 import BotMenuView from "./views/BotMenuView.vue";
 import DiagnosticsView from "./views/DiagnosticsView.vue";
+import SettingsView from "./views/SettingsView.vue";
 
 const tab = ref("mappings");
 const pluginState = ref(null);
@@ -178,6 +176,7 @@ const navTabs = [
   { value: "groups", label: "群配对与同步", icon: "$groups" },
   { value: "bot", label: "Bot 与菜单面板", icon: "$bot" },
   { value: "diagnostics", label: "接口诊断", icon: "$diagnostics" },
+  { value: "settings", label: "配置", icon: "$settings" },
 ];
 
 const botOptions = computed(() =>
@@ -259,6 +258,52 @@ body {
 
 .v-application {
   background: rgb(var(--v-theme-background));
+}
+
+/* Match AstrBot dashboard compact dialog titles instead of Vuetify's 3rem text-h3. */
+.v-dialog .v-card-title.text-h3 {
+  font-size: 17px !important;
+  font-weight: 600 !important;
+  line-height: 1.4 !important;
+  letter-spacing: -0.01em !important;
+}
+
+/* Prevent Vuetify v-switch (.v-input { flex: 1 1 auto }) from stretching inside flex cards. */
+.qop-page .v-switch,
+.v-dialog .v-switch {
+  flex: 0 0 auto !important;
+  width: auto !important;
+}
+
+.qop-page .v-switch .v-selection-control,
+.v-dialog .v-switch .v-selection-control {
+  min-height: 36px;
+}
+
+/* Clean dropdown menu chrome for v-select and v-combobox popovers. */
+.v-overlay.v-menu > .v-overlay__content {
+  border-radius: 14px !important;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14) !important;
+}
+
+.v-overlay.v-menu > .v-overlay__content > .v-list {
+  padding: 6px !important;
+  border-radius: 14px !important;
+  border: 1px solid rgba(15, 23, 42, 0.08) !important;
+  background: rgb(var(--v-theme-surface)) !important;
+  box-shadow: none !important;
+}
+
+.v-overlay.v-menu .v-list-item {
+  min-height: 38px !important;
+  padding: 6px 12px !important;
+  margin: 2px 0;
+  border-radius: 10px !important;
+}
+
+.v-overlay.v-menu .v-list-item-title {
+  font-size: 13.5px !important;
+  line-height: 1.45;
 }
 
 .qop-page {
@@ -359,43 +404,21 @@ body {
   font-weight: 600;
 }
 
-.bot-picker {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 12px;
-  height: 36px;
-  border-radius: var(--qop-radius-control);
+.topbar-bot-select {
+  min-width: 196px;
+  max-width: 280px;
+}
+
+.topbar-bot-select .v-field {
+  border-radius: var(--qop-radius-control) !important;
   background: var(--qop-card);
-  border: 1px solid var(--qop-card-border);
-  box-shadow: var(--qop-card-shadow);
-}
-
-.bot-picker__select {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--qop-text);
   font-size: 13px;
-  font-weight: 500;
-  padding-right: 18px;
-  cursor: pointer;
-  outline: none;
 }
 
-.bot-picker__select option {
-  background: rgb(var(--v-theme-surface));
-  color: rgb(var(--v-theme-on-surface));
-}
-
-.bot-picker__chevron {
-  position: absolute;
-  right: 10px;
-  width: 14px;
-  height: 14px;
-  color: var(--qop-muted);
-  pointer-events: none;
+.topbar-bot-select .v-field__input {
+  min-height: 36px;
+  padding-top: 6px;
+  padding-bottom: 6px;
 }
 
 .status-dot {
@@ -412,10 +435,6 @@ body {
 
 .status-dot--err {
   background: rgb(var(--v-theme-error));
-}
-
-.status-dot--warn {
-  background: rgb(var(--v-theme-warning));
 }
 
 .status-pill {

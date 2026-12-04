@@ -2,21 +2,38 @@
   <div>
     <div class="section-toolbar">
       <div>
-        <h2 class="section-title">官机 API v2 接口诊断</h2>
+        <h2 class="section-title">接口诊断</h2>
         <div class="section-subtitle">
-          逐项探测当前 AppID 与目标群的实际接口权限、HTTP 状态码、腾讯业务错误码与原始响应
+          切换探测 QQ 官方机器人开放平台 API v2 与 QQ 网页端（qun.qq.com / qinfo.clt.qq.com）的实际权限与响应
         </div>
       </div>
 
       <div class="toolbar-controls">
+        <div class="range-switch" role="group">
+          <button
+            v-for="sec in probeSections"
+            :key="sec.id"
+            type="button"
+            class="range-chip"
+            :class="{ active: activeSectionId === sec.id }"
+            @click="activeSectionId = sec.id"
+          >
+            {{ sec.tabLabel }} ({{ sec.items.length }})
+          </button>
+        </div>
+
         <button
           type="button"
           class="action-btn action-btn--primary"
-          :disabled="running || !bot?.online"
-          @click="runProbes(null)"
+          :disabled="
+            running ||
+            !activeSection.items.length ||
+            (activeSection.requiresBot && !bot?.online)
+          "
+          @click="runProbes(activeSection.items.map((p) => p.id))"
         >
           <v-icon icon="$play" size="16" />
-          <span>全量只读探测</span>
+          <span>{{ activeSection.runLabel }}</span>
         </button>
       </div>
     </div>
@@ -27,7 +44,7 @@
           <v-select
             v-model="selectedGroupOpenid"
             :items="groupOptions"
-            label="选择测试群（用于群接口探测，可留空仅测 Bot/全局接口）"
+            label="选择测试群（用于群接口及对应真实群号探测，可留空仅测全局接口）"
             clearable
             density="compact"
             variant="outlined"
@@ -47,6 +64,26 @@
     </section>
 
     <section class="panel-card">
+      <div class="section-toolbar">
+        <div>
+          <h3 class="section-title">{{ activeSection.title }}</h3>
+          <div class="section-subtitle">{{ activeSection.subtitle }}</div>
+        </div>
+        <div class="toolbar-controls">
+          <span
+            v-if="activeSection.id === 'web'"
+            class="status-pill"
+            :class="webSession.logged_in ? 'status-pill--ok' : 'status-pill--muted'"
+          >
+            {{
+              webSession.logged_in
+                ? `网页已登录 (${webSession.account_uin || "QQ"})`
+                : "网页未登录（请先在「群配对与同步」扫码）"
+            }}
+          </span>
+        </div>
+      </div>
+
       <div class="table-wrap">
         <table class="data-table">
           <thead>
@@ -54,14 +91,19 @@
               <th>接口</th>
               <th>路径</th>
               <th>结果状态</th>
-              <th>HTTP / 腾讯码</th>
+              <th>HTTP / 业务码</th>
               <th>说明 / Trace ID</th>
               <th class="text-right">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="probe in catalog" :key="probe.id">
-              <td class="font-weight-medium">{{ probe.label }}</td>
+            <tr v-for="probe in activeSection.items" :key="probe.id">
+              <td class="font-weight-medium">
+                <span>{{ probe.label }}</span>
+                <span v-if="probe.beta" class="status-pill status-pill--muted ml-2">
+                  需内测
+                </span>
+              </td>
               <td class="mono cell-sub">{{ probe.method }} {{ probe.path }}</td>
               <td>
                 <template v-if="resultsById[probe.id]">
@@ -78,7 +120,11 @@
                     可用 (ok)
                   </span>
                   <span
-                    v-else-if="resultsById[probe.id].code === 'no_permission' || resultsById[probe.id].code === 'group_permission_disabled'"
+                    v-else-if="
+                      resultsById[probe.id].code === 'no_permission' ||
+                      resultsById[probe.id].code === 'group_permission_disabled' ||
+                      resultsById[probe.id].code === 'qinfo_auth_rejected'
+                    "
                     class="status-pill status-pill--warn"
                   >
                     {{ resultsById[probe.id].code }}
@@ -117,7 +163,7 @@
                   <button
                     type="button"
                     class="action-btn action-btn--sm"
-                    :disabled="running || !bot?.online"
+                    :disabled="running || (activeSection.requiresBot && !bot?.online)"
                     @click="runProbes([probe.id])"
                   >
                     <v-icon icon="$play" size="14" />
@@ -170,8 +216,10 @@ const emit = defineEmits(["toast"]);
 const catalog = ref([]);
 const groups = ref([]);
 const selectedGroupOpenid = ref("");
+const activeSectionId = ref("official");
 const running = ref(false);
 const resultsById = reactive({});
+const webSession = reactive({ logged_in: false, account_uin: "" });
 
 const detailDialog = reactive({
   open: false,
@@ -186,6 +234,33 @@ const groupOptions = computed(() =>
   })),
 );
 
+const probeSections = computed(() => [
+  {
+    id: "official",
+    tabLabel: "官机 API v2",
+    title: "QQ 官方机器人开放平台 API v2",
+    subtitle: "复用当前官机适配器的 Token 请求 api.sgroup.qq.com，探测各项接口权限与返回",
+    runLabel: "探测官机接口",
+    requiresBot: true,
+    items: catalog.value.filter((p) => p.group !== "web"),
+  },
+  {
+    id: "web",
+    tabLabel: "QQ 网页端接口",
+    title: "QQ 群网页端接口（qun.qq.com / qinfo.clt.qq.com）",
+    subtitle: "复用「群配对与同步」中的扫码登录态，探测网页好友列表与 qinfo 群资料是否可用",
+    runLabel: "探测网页接口",
+    requiresBot: false,
+    items: catalog.value.filter((p) => p.group === "web"),
+  },
+]);
+
+const activeSection = computed(
+  () =>
+    probeSections.value.find((sec) => sec.id === activeSectionId.value) ||
+    probeSections.value[0],
+);
+
 async function loadMeta() {
   try {
     const [catRes, grpRes] = await Promise.all([
@@ -194,6 +269,9 @@ async function loadMeta() {
     ]);
     catalog.value = catRes.probes || [];
     groups.value = grpRes.groups || [];
+    if (grpRes.web_session) {
+      Object.assign(webSession, grpRes.web_session);
+    }
     if (!selectedGroupOpenid.value && groups.value.length) {
       selectedGroupOpenid.value = groups.value[0].group_openid;
     }
