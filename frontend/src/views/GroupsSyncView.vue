@@ -6,7 +6,7 @@
         <div>
           <h2 class="section-title">管理员网页登录与真实群名单抓取</h2>
           <div class="section-subtitle">
-            通过纯 HTTPS 扫码登录 qun.qq.com 抓取真实 QQ 号群名单
+            通过纯 HTTPS 扫码登录 qun.qq.com 抓取真实 QQ 号群名单；扫码 QQ 需与官机 Bot 在同一个群，仅两者共同群聊可正常配对与匹配
           </div>
         </div>
 
@@ -285,7 +285,7 @@
             />
             <div class="mt-3 font-weight-medium">{{ qrDialog.message }}</div>
             <div class="cell-sub mt-1">
-              请使用该群的群主或管理员账号扫码确认
+              请使用与官机 Bot 在同一群内的 QQ 账号扫码确认（仅两者共同群聊可正常匹配）
             </div>
           </template>
         </v-card-text>
