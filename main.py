@@ -41,6 +41,7 @@ from .core.storage import MappingStore
 from .core.web_qun import WebQunError, WebQunManager
 
 USER_INFO_CACHE_TTL_SEC = 3600
+WEB_AUTO_SYNC_COOLDOWN_SEC = 300
 
 
 def _read_plugin_version() -> str:
@@ -52,7 +53,7 @@ def _read_plugin_version() -> str:
                 return line.partition(":")[2].strip()
     except OSError:
         pass
-    return "0.2.1"
+    return "0.2.2"
 
 
 @register(
@@ -84,6 +85,9 @@ class QQOfficialPlusPlugin(Star):
         self.avatar_matcher = AvatarMatcher(self.store, self.settings)
         self._user_info_checked_at: dict[tuple[str, str], float] = {}
         self._group_info_checked_at: dict[tuple[str, str], float] = {}
+        self._auto_pair_checked_at: dict[str, float] = {}
+        self._web_members_synced_at: dict[str, float] = {}
+        self._web_friends_synced_at: float = 0.0
         self.public_api = QQOfficialPlusPublicAPI(self)
         self.page_api = QQOfficialPlusPageAPI(self)
         self.page_api.register()
@@ -465,11 +469,77 @@ class QQOfficialPlusPlugin(Star):
             bot_probe_by_group=bot_probe_by_group,
         )
 
-    async def auto_pair_high_confidence_groups(self, appid: str) -> int:
+    async def ensure_web_group_members(
+        self, group_qq: str, *, force_refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        """Return cached web group members, auto-fetching from ``qun.qq.com`` when needed.
+
+        Automatically fetches the real-QQ member roster whenever the local snapshot
+        is empty (or ``force_refresh=True``) and the persisted ``qun.qq.com`` web
+        session is active, throttled by ``WEB_AUTO_SYNC_COOLDOWN_SEC`` per group.
+
+        Args:
+            group_qq: Numeric QQ group number.
+            force_refresh: Attempt a live refresh even when cached rows exist
+                (still subject to cooldown).
+
+        Returns:
+            List of cached or freshly fetched web group member dicts.
+        """
+        clean_gc = str(group_qq or "").strip()
+        if not clean_gc.isdigit():
+            return []
+        cached = await self.store.list_web_group_members(clean_gc)
+        if cached and not force_refresh:
+            return cached
+        if not self.web_qun.get_session_status()["logged_in"]:
+            return cached
+
+        now = time.monotonic()
+        last = self._web_members_synced_at.get(clean_gc)
+        if last is not None and (now - last) < WEB_AUTO_SYNC_COOLDOWN_SEC:
+            return cached
+        self._web_members_synced_at[clean_gc] = now
+
+        try:
+            fetched = await self.web_qun.fetch_group_members(clean_gc)
+            await self.store.replace_web_group_members(clean_gc, fetched["members"])
+            cached_group_map = {
+                str(g.get("group_qq") or ""): g
+                for g in self.web_qun.get_cached_group_list()
+            }
+            g_meta = cached_group_map.get(clean_gc) or {}
+            await self.store.upsert_web_group_profile(
+                clean_gc,
+                group_name=str(g_meta.get("group_name") or "") or None,
+                owner_qq=str(g_meta.get("owner") or "") or None,
+                member_count=fetched.get("count"),
+                max_member_count=fetched.get("max_count"),
+            )
+            logger.info(
+                "Auto-fetched web member snapshot for paired group %s (%d members)",
+                clean_gc,
+                len(fetched["members"]),
+            )
+            return await self.store.list_web_group_members(clean_gc)
+        except WebQunError as exc:
+            logger.debug(
+                "Auto-fetch web group members failed for group %s: %s", clean_gc, exc
+            )
+            return cached
+
+    async def auto_pair_high_confidence_groups(
+        self, appid: str, *, match_members: bool = True, force: bool = False
+    ) -> int:
         """Automatically pair unpaired official groups with high/verified web matches.
+
+        For every newly paired group, also auto-fetches its web member snapshot
+        (when logged in) and auto-matches any previously observed members.
 
         Args:
             appid: Official Bot AppID.
+            match_members: Immediately auto-match observed users in newly paired groups.
+            force: Bypass the per-AppID cooldown throttle.
 
         Returns:
             Number of newly paired groups.
@@ -479,8 +549,16 @@ class QQOfficialPlusPlugin(Star):
             return 0
         web_groups = self.web_qun.get_cached_group_list()
         snapshots = await self.store.list_web_snapshot_summaries()
-        if not web_groups and not snapshots:
+        web_logged_in = self.web_qun.get_session_status()["logged_in"]
+        if not web_groups and not snapshots and not web_logged_in:
             return 0
+
+        now = time.monotonic()
+        if not force:
+            last = self._auto_pair_checked_at.get(appid)
+            if last is not None and (now - last) < WEB_AUTO_SYNC_COOLDOWN_SEC:
+                return 0
+        self._auto_pair_checked_at[appid] = now
 
         preview = await self.build_group_auto_match_preview(
             appid, refresh_official=False
@@ -506,6 +584,9 @@ class QQOfficialPlusPlugin(Star):
                 source="auto_match",
             )
             paired += 1
+            if match_members:
+                with suppress(Exception):
+                    await self.auto_match_group_observed(appid, g_oid)
         return paired
 
     async def auto_match_group_observed(
@@ -520,7 +601,8 @@ class QQOfficialPlusPlugin(Star):
     ) -> int:
         """Auto-match observed members of a paired group against its web QQ snapshot.
 
-        Never overwrites existing ``confirmed`` mappings.
+        Automatically fetches the web member snapshot when missing (or stale on a
+        miss) while ``qun.qq.com`` is logged in. Never overwrites ``confirmed`` rows.
 
         Args:
             appid: Official Bot AppID.
@@ -536,9 +618,6 @@ class QQOfficialPlusPlugin(Star):
         group_qq = await self.store.resolve_group_qq(appid, group_openid)
         if not group_qq:
             return 0
-        web_members = await self.store.list_web_group_members(group_qq)
-        if not web_members:
-            return 0
         observed = await self.store.list_observed_members(appid, group_openid)
         if only_openids is not None:
             observed = [
@@ -547,50 +626,73 @@ class QQOfficialPlusPlugin(Star):
         if not observed:
             return 0
 
+        had_snapshot_before = bool(await self.store.list_web_group_members(group_qq))
+        web_members = await self.ensure_web_group_members(group_qq)
+        if not web_members:
+            return 0
+
         existing = await self.store.export_user_mappings(appid)
+        bot = await self.store.get_bot(appid)
+        exclude_uins = {bot.bot_qq} if bot and bot.bot_qq else None
         enable_av = (
             self.settings.enable_avatar_matching if use_avatar is None else use_avatar
         )
-        avatar_signals: dict[str, dict[str, dict[str, Any]]] | None = None
-        if enable_av:
-            avatar_signals, _ = await self.avatar_matcher.compute_group_avatar_signals(
-                appid,
-                observed,
-                web_members,
-                force_refresh=force_refresh_avatars,
-                max_web_fetch=max_web_fetch,
-            )
 
-        preview = match_group_members(
-            observed,
-            web_members,
-            existing,
-            tolerance_seconds=self.settings.join_time_tolerance_seconds,
-            speak_time_tolerance_seconds=self.settings.speak_time_tolerance_seconds,
-            auto_confirm_enabled=self.settings.auto_confirm_enabled,
-            auto_confirm_threshold=self.settings.auto_confirm_threshold,
-            avatar_signals=avatar_signals,
-            appid=appid,
-        )
-        written = 0
-        for item in preview.get("matches", []):
-            oid = str(item.get("openid") or "").strip()
-            if only_openids is not None and oid not in only_openids:
-                continue
-            src = str(item.get("source") or "event_auto_match")
-            _, changed = await self.store.upsert_user_mapping(
-                appid,
-                oid,
-                str(item["qq"]),
-                status=str(item.get("suggested_status") or "candidate"),
-                source=src,
-                confidence=float(item.get("confidence", 0.6)),
-                nickname=str(item.get("nickname") or ""),
-                group_card=str(item.get("group_card") or ""),
-                overwrite_confirmed=False,
+        async def _run_match(members_pool: list[dict[str, Any]]) -> int:
+            avatar_signals: dict[str, dict[str, dict[str, Any]]] | None = None
+            if enable_av:
+                (
+                    avatar_signals,
+                    _,
+                ) = await self.avatar_matcher.compute_group_avatar_signals(
+                    appid,
+                    observed,
+                    members_pool,
+                    force_refresh=force_refresh_avatars,
+                    max_web_fetch=max_web_fetch,
+                )
+
+            preview = match_group_members(
+                observed,
+                members_pool,
+                existing,
+                tolerance_seconds=self.settings.join_time_tolerance_seconds,
+                speak_time_tolerance_seconds=self.settings.speak_time_tolerance_seconds,
+                auto_confirm_enabled=self.settings.auto_confirm_enabled,
+                auto_confirm_threshold=self.settings.auto_confirm_threshold,
+                avatar_signals=avatar_signals,
+                appid=appid,
+                exclude_uins=exclude_uins,
             )
-            if changed:
-                written += 1
+            count = 0
+            for item in preview.get("matches", []):
+                oid = str(item.get("openid") or "").strip()
+                if only_openids is not None and oid not in only_openids:
+                    continue
+                src = str(item.get("source") or "event_auto_match")
+                _, changed = await self.store.upsert_user_mapping(
+                    appid,
+                    oid,
+                    str(item["qq"]),
+                    status=str(item.get("suggested_status") or "candidate"),
+                    source=src,
+                    confidence=float(item.get("confidence", 0.6)),
+                    nickname=str(item.get("nickname") or ""),
+                    group_card=str(item.get("group_card") or ""),
+                    overwrite_confirmed=False,
+                )
+                if changed:
+                    count += 1
+            return count
+
+        written = await _run_match(web_members)
+        # If an older cached snapshot missed a newly joined member, refresh once (throttled).
+        if written == 0 and had_snapshot_before:
+            refreshed_members = await self.ensure_web_group_members(
+                group_qq, force_refresh=True
+            )
+            if len(refreshed_members) != len(web_members):
+                written = await _run_match(refreshed_members)
         return written
 
     async def auto_match_unmapped_by_avatar(
@@ -628,6 +730,8 @@ class QQOfficialPlusPlugin(Star):
             buckets.setdefault(g_qq, []).append(row)
 
         existing = await self.store.export_user_mappings(appid)
+        bot = await self.store.get_bot(appid)
+        exclude_uins = {bot.bot_qq} if bot and bot.bot_qq else None
         all_web_cache: list[dict[str, Any]] | None = None
         total_matched = 0
         total_conflicts = 0
@@ -635,13 +739,25 @@ class QQOfficialPlusPlugin(Star):
 
         for g_qq, obs_rows in buckets.items():
             if g_qq:
-                web_members = await self.store.list_web_group_members(g_qq)
+                web_members = await self.ensure_web_group_members(g_qq)
             else:
                 if all_web_cache is None:
+                    friends = await self.store.list_web_friends()
+                    if (
+                        not friends
+                        and self.web_qun.get_session_status()["logged_in"]
+                        and (time.monotonic() - self._web_friends_synced_at)
+                        >= WEB_AUTO_SYNC_COOLDOWN_SEC
+                    ):
+                        self._web_friends_synced_at = time.monotonic()
+                        with suppress(WebQunError):
+                            fetched_friends = await self.web_qun.fetch_friend_list()
+                            await self.store.replace_web_friends(fetched_friends)
+                            friends = await self.store.list_web_friends()
                     merged: dict[str, dict[str, Any]] = {}
                     for mem in await self.store.list_all_web_group_members():
                         merged[str(mem["uin"])] = mem
-                    for friend in await self.store.list_web_friends():
+                    for friend in friends:
                         merged.setdefault(str(friend["uin"]), friend)
                     all_web_cache = list(merged.values())
                 web_members = all_web_cache
@@ -665,6 +781,7 @@ class QQOfficialPlusPlugin(Star):
                 auto_confirm_threshold=self.settings.auto_confirm_threshold,
                 avatar_signals=avatar_signals,
                 appid=appid,
+                exclude_uins=exclude_uins,
             )
             total_conflicts += len(preview.get("conflicts", []))
             for item in preview.get("matches", []):
@@ -727,6 +844,8 @@ class QQOfficialPlusPlugin(Star):
 
         try:
             if is_group and group_openid and self.settings.record_groups_from_events:
+                existing_group = await self.store.get_group(appid, group_openid)
+                is_new_group = existing_group is None
                 group_obj = getattr(event.message_obj, "group", None)
                 group_name = str(getattr(group_obj, "group_name", "") or "").strip()
                 member_count = getattr(group_obj, "member_count", None)
@@ -742,7 +861,9 @@ class QQOfficialPlusPlugin(Star):
                 if self.settings.auto_fetch_group_info:
                     await self.refresh_group_official_metadata(appid, group_openid)
                 if self.settings.auto_pair_groups_on_sync:
-                    await self.auto_pair_high_confidence_groups(appid)
+                    await self.auto_pair_high_confidence_groups(
+                        appid, force=is_new_group
+                    )
 
             if self.settings.record_members_from_events:
                 observed: list[dict[str, Any]] = []

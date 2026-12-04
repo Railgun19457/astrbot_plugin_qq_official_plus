@@ -861,7 +861,13 @@ class QQOfficialPlusPageAPI:
             group_name=group_name or None,
             source="manual",
         )
-        return json_response({"group": record.to_dict()})
+        auto_matched = 0
+        if group_qq:
+            with suppress(Exception):
+                auto_matched = await self.plugin.auto_match_group_observed(
+                    appid, group_openid
+                )
+        return json_response({"group": record.to_dict(), "auto_matched": auto_matched})
 
     async def page_group_delete(self):
         body = await _read_json_body()
@@ -1012,6 +1018,7 @@ class QQOfficialPlusPageAPI:
         if bot_qq and bot_qq.isdigit():
             await self.plugin.store.upsert_bot(appid, bot_qq=bot_qq)
         applied = 0
+        auto_matched = 0
         for row in pairings:
             if not isinstance(row, dict):
                 continue
@@ -1028,7 +1035,11 @@ class QQOfficialPlusPageAPI:
                 source="auto_match",
             )
             applied += 1
-        return json_response({"applied": applied})
+            with suppress(Exception):
+                auto_matched += await self.plugin.auto_match_group_observed(
+                    appid, g_oid
+                )
+        return json_response({"applied": applied, "auto_matched": auto_matched})
 
     async def page_member_match_preview(self):
         body = await _read_json_body()
@@ -1071,8 +1082,10 @@ class QQOfficialPlusPageAPI:
                 appid, group_openid
             )
 
-        web_members = await self.plugin.store.list_web_group_members(group_qq)
+        web_members = await self.plugin.ensure_web_group_members(group_qq)
         existing = await self.plugin.store.export_user_mappings(appid)
+        bot = await self.plugin.store.get_bot(appid)
+        exclude_uins = {bot.bot_qq} if bot and bot.bot_qq else None
         avatar_signals: dict[str, dict[str, dict[str, Any]]] | None = None
         avatar_stats: dict[str, int] | None = None
         avatar_matcher = getattr(self.plugin, "avatar_matcher", None)
@@ -1097,6 +1110,7 @@ class QQOfficialPlusPageAPI:
             auto_confirm_threshold=self.plugin.settings.auto_confirm_threshold,
             avatar_signals=avatar_signals,
             appid=appid,
+            exclude_uins=exclude_uins,
         )
         preview["group_openid"] = group_openid
         preview["group_qq"] = group_qq
@@ -1177,15 +1191,25 @@ class QQOfficialPlusPageAPI:
         try:
             groups = await self.plugin.web_qun.fetch_group_list()
             auto_paired = 0
+            auto_matched = 0
             if self.plugin.settings.auto_pair_groups_on_sync:
                 for bot in await self.plugin.store.list_bots():
                     auto_paired += await self.plugin.auto_pair_high_confidence_groups(
-                        bot.appid
+                        bot.appid, match_members=False, force=True
                     )
+                    for grp in await self.plugin.store.list_groups(bot.appid):
+                        if grp.group_qq:
+                            with suppress(Exception):
+                                auto_matched += (
+                                    await self.plugin.auto_match_group_observed(
+                                        bot.appid, grp.group_openid
+                                    )
+                                )
             return json_response(
                 {
                     "groups": groups,
                     "auto_paired": auto_paired,
+                    "auto_matched": auto_matched,
                     "web_session": self.plugin.web_qun.get_session_status(),
                 }
             )

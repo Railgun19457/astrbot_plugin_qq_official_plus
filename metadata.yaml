@@ -1,7 +1,7 @@
 name: astrbot_plugin_qq_official_plus
 display_name: QQ 官机增强
 desc: QQ 官方机器人 v2 接口封装、多官机身份映射（OpenID ↔ QQ 号）、网页扫码同步与可视化管理后台
-version: 0.2.1
+version: 0.2.2
 author: Railgun19457
 repo: https://github.com/Railgun19457/astrbot_plugin_qq_official_plus
 astrbot_version: ">=4.30.0"

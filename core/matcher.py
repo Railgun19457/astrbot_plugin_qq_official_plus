@@ -64,6 +64,7 @@ def match_group_members(
     auto_confirm_threshold: float = 0.80,
     avatar_signals: dict[str, dict[str, dict[str, Any]]] | None = None,
     appid: str = "",
+    exclude_uins: set[str] | None = None,
 ) -> dict[str, Any]:
     """Match official-side members against web-scraped QQ members with structured evidence.
 
@@ -94,6 +95,7 @@ def match_group_members(
         if item.status == "confirmed" and item.qq
     }
     av_signals = avatar_signals or {}
+    excluded = {str(u).strip() for u in (exclude_uins or set()) if str(u).strip()}
 
     already_confirmed: list[dict[str, Any]] = []
     pending_observed: list[dict[str, Any]] = []
@@ -155,7 +157,7 @@ def match_group_members(
 
         for web in web_members:
             uin = str(web.get("uin") or "").strip()
-            if not uin:
+            if not uin or uin in excluded:
                 continue
             web_nick = _norm(web.get("nick"))
             web_card = _norm(web.get("card"))
@@ -174,7 +176,12 @@ def match_group_members(
             speak_ok = (
                 speak_delta is not None and speak_delta <= speak_time_tolerance_seconds
             )
-            nick_ok = bool(obs_nick) and obs_nick == web_nick
+            nick_ok = (bool(obs_nick) and obs_nick == web_nick) or (
+                not obs_nick
+                and not web_card
+                and bool(obs_card)
+                and obs_card == web_nick
+            )
             card_ok = bool(obs_card) and bool(web_card) and obs_card == web_card
             role_match = obs_role is not None and obs_role == web_role
             role_conflict = obs_role is not None and obs_role != web_role

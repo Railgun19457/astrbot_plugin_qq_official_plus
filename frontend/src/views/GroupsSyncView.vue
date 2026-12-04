@@ -898,8 +898,13 @@ async function fetchWebGroups() {
       Object.assign(localWebSession, res.web_session);
     }
     const pairedTip = res.auto_paired ? `，自动配对 ${res.auto_paired} 个群` : "";
-    emit("toast", `已拉取 ${webGroups.value.length} 个网页群${pairedTip}`, "success");
-    if (res.auto_paired) {
+    const matchedTip = res.auto_matched ? `，自动匹配 ${res.auto_matched} 位成员` : "";
+    emit(
+      "toast",
+      `已拉取 ${webGroups.value.length} 个网页群${pairedTip}${matchedTip}`,
+      "success",
+    );
+    if (res.auto_paired || res.auto_matched) {
       await load();
     }
   } catch (error) {
@@ -1088,7 +1093,8 @@ async function applyGroupAutoMatch() {
       pairings,
     });
     autoMatchDialog.open = false;
-    emit("toast", `已应用 ${res.applied} 条群配对`, "success");
+    const matchTip = res.auto_matched ? `，自动匹配 ${res.auto_matched} 位成员` : "";
+    emit("toast", `已应用 ${res.applied} 条群配对${matchTip}`, "success");
     await load();
   } catch (error) {
     emit("toast", error?.message || "应用配对失败", "error");

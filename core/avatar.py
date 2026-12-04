@@ -372,8 +372,11 @@ class AvatarMatcher:
             oid = str(obs.get("openid") or "").strip()
             if not oid:
                 continue
-            url = str(obs.get("avatar") or "").strip() or official_avatar_url(
-                appid, oid
+            # Prefer permanent 100x100 q.qlogo.cn URL over expiring signed thirdqq URLs.
+            url = (
+                official_avatar_url(appid, oid)
+                if appid
+                else str(obs.get("avatar") or "").strip()
             )
             obs_items.append((f"oid:{appid}:{oid}", url))
             for field in ("username", "member_nickname"):
@@ -409,8 +412,8 @@ class AvatarMatcher:
             max_fetch=max_web_fetch,
         )
 
-        # Map web uin -> (fp, nick, card) for fast inner loop.
-        web_entries: list[tuple[str, AvatarFingerprint, str, str]] = []
+        # Map web uin -> (fp, nick, card, join_time, last_speak_time) for fast inner loop.
+        web_entries: list[tuple[str, AvatarFingerprint, str, str, int, int]] = []
         for web in web_members:
             uin = str(web.get("uin") or "").strip()
             fp = web_fps.get(f"qq:{uin}")
@@ -422,6 +425,8 @@ class AvatarMatcher:
                     fp,
                     " ".join(str(web.get("nick") or "").strip().split()),
                     " ".join(str(web.get("card") or "").strip().split()),
+                    int(web.get("join_time") or 0),
+                    int(web.get("last_speak_time") or 0),
                 )
             )
 
@@ -434,18 +439,28 @@ class AvatarMatcher:
                 continue
             o_nick = " ".join(str(obs.get("username") or "").strip().split())
             o_card = " ".join(str(obs.get("member_nickname") or "").strip().split())
+            o_join = int(obs.get("joined_at") or 0)
+            o_seen = int(obs.get("last_seen_at") or 0)
             per_oid: dict[str, dict[str, Any]] = {}
-            for uin, wfp, w_nick, w_card in web_entries:
+            for uin, wfp, w_nick, w_card, w_join, w_speak in web_entries:
                 same_name = (bool(o_nick) and o_nick == w_nick) or (
                     bool(o_card) and o_card == w_card
                 )
+                time_adjacent = (
+                    o_join > 0 and w_join > 0 and abs(o_join - w_join) <= 60
+                ) or (o_seen > 0 and w_speak > 0 and abs(o_seen - w_speak) <= 60)
                 dhash_dist = (ofp.dhash ^ wfp.dhash).bit_count()
-                # Fast-path skip when neither structurally close nor sharing a name.
-                if not same_name and dhash_dist > AVATAR_MATCH_MAX_DHASH:
+                # Fast-path skip when neither structurally close nor name/time-adjacent.
+                if (
+                    not same_name
+                    and not time_adjacent
+                    and dhash_dist > AVATAR_MATCH_MAX_DHASH
+                ):
                     continue
                 cmp = compare_fingerprints(ofp, wfp)
                 if cmp["matched"] or (
-                    same_name and (cmp["mismatched"] or cmp["is_default"])
+                    (same_name or time_adjacent)
+                    and (cmp["mismatched"] or cmp["is_default"])
                 ):
                     per_oid[uin] = cmp
                     if cmp["matched"]:
