@@ -544,11 +544,13 @@ def match_groups_automatically(
     web_profiles_by_group: dict[str, dict[str, Any]] | None = None,
     observed_by_group: dict[str, list[dict[str, Any]]] | None = None,
     confirmed_qq_by_openid: dict[str, str] | None = None,
+    bot_probe_by_group: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Verify and suggest ``group_openid <-> group_qq`` pairings using unified checks.
 
     Verification dimensions:
-    1. ``bot_presence``: Official Bot QQ or nickname appears in ``web_group_members``.
+    1. ``bot_presence``: Official Bot QQ or nickname appears in ``web_group_members``
+       or single-request ``bot_probe_by_group`` search results.
     2. ``bot_join_time``: Official ``bot_joined_at`` matches web ``join_time`` of Bot QQ.
     3. ``bot_admin_role``: Official ``bot_state`` admin flag matches web ``role == 1``.
     4. ``group_name``: Exact normalized group name match.
@@ -566,6 +568,8 @@ def match_groups_automatically(
         web_profiles_by_group: Cached ``group_qq -> rich profile`` dicts (qinfo/web).
         observed_by_group: Cached ``group_openid -> observed_members`` lists.
         confirmed_qq_by_openid: Confirmed ``openid -> qq`` mappings for this AppID.
+        bot_probe_by_group: Optional lightweight ``group_qq -> probe`` results from
+            ``WebQunManager.probe_group_for_member``.
 
     Returns:
         Dictionary containing ``suggestions``, ``detected_bot_qqs``, and ``summary``.
@@ -574,10 +578,11 @@ def match_groups_automatically(
     profile_map = web_profiles_by_group or {}
     obs_map = observed_by_group or {}
     confirmed_map = confirmed_qq_by_openid or {}
+    probe_map = bot_probe_by_group or {}
     clean_bot_qq = str(bot_qq or "").strip()
     norm_bot_name = _norm(bot_name)
 
-    # Auto-detect candidate bot QQ numbers from synced web member lists using bot_name.
+    # Auto-detect candidate bot QQ numbers from synced web member lists or probes.
     bot_qq_hits: dict[str, dict[str, Any]] = {}
     if norm_bot_name:
         for group_qq, members in web_map.items():
@@ -599,6 +604,25 @@ def match_groups_automatically(
                         entry["groups"].append(group_qq)
                     if int(mem.get("role", 2)) == 1:
                         entry["is_admin_anywhere"] = True
+        for group_qq, probe in probe_map.items():
+            mem = probe.get("member")
+            if isinstance(mem, dict) and _norm(mem.get("nick")) == norm_bot_name:
+                uin = str(mem.get("uin") or "").strip()
+                if not uin:
+                    continue
+                entry = bot_qq_hits.setdefault(
+                    uin,
+                    {
+                        "uin": uin,
+                        "nick": mem.get("nick", ""),
+                        "groups": [],
+                        "is_admin_anywhere": False,
+                    },
+                )
+                if group_qq not in entry["groups"]:
+                    entry["groups"].append(group_qq)
+                if int(mem.get("role", 2)) == 1:
+                    entry["is_admin_anywhere"] = True
 
     detected_bot_qqs = sorted(
         bot_qq_hits.values(),
@@ -649,43 +673,79 @@ def match_groups_automatically(
             checks: list[dict[str, Any]] = []
             w_members = web_map.get(gc, [])
             w_profile = profile_map.get(gc) or {}
+            w_probe = probe_map.get(gc)
 
-            # 1. Bot presence in web member list.
+            # 1. Bot presence in web member list or lightweight Bot QQ probe.
             bot_member: dict[str, Any] | None = None
+            bot_checked_by_uin = False
             if clean_bot_qq and w_members:
+                bot_checked_by_uin = True
                 for mem in w_members:
                     if str(mem.get("uin") or "").strip() == clean_bot_qq:
                         bot_member = mem
-                        score += 50
-                        msg = f"Bot QQ ({clean_bot_qq}) 在群内"
-                        reasons.append(msg)
-                        checks.append(
-                            {
-                                "key": "bot_presence",
-                                "label": "Bot 在群",
-                                "status": "pass",
-                                "weight": 50,
-                                "detail": clean_bot_qq,
-                            }
-                        )
                         break
-            elif norm_bot_name and w_members:
-                for mem in w_members:
-                    if _norm(mem.get("nick")) == norm_bot_name:
-                        bot_member = mem
-                        score += 30
-                        msg = f"群内存在同名 Bot ({mem.get('uin')})"
-                        reasons.append(msg)
-                        checks.append(
-                            {
-                                "key": "bot_presence",
-                                "label": "同名 Bot 在群",
-                                "status": "pass",
-                                "weight": 30,
-                                "detail": str(mem.get("uin") or ""),
-                            }
-                        )
-                        break
+            elif clean_bot_qq and isinstance(w_probe, dict):
+                if w_probe.get("searched_by_uin"):
+                    bot_checked_by_uin = True
+                probed_mem = w_probe.get("member")
+                if (
+                    isinstance(probed_mem, dict)
+                    and str(probed_mem.get("uin") or "").strip() == clean_bot_qq
+                ):
+                    bot_member = probed_mem
+
+            if bot_member is not None:
+                score += 50
+                msg = f"Bot QQ ({clean_bot_qq}) 在群内"
+                reasons.append(msg)
+                checks.append(
+                    {
+                        "key": "bot_presence",
+                        "label": "Bot 在群",
+                        "status": "pass",
+                        "weight": 50,
+                        "detail": clean_bot_qq,
+                    }
+                )
+            elif bot_checked_by_uin:
+                # Definitive negative proof: this group does not contain our Bot QQ.
+                score -= 50
+                reasons.append(f"Bot QQ ({clean_bot_qq}) 不在该群内")
+                checks.append(
+                    {
+                        "key": "bot_presence",
+                        "label": "Bot 不在该群",
+                        "status": "fail",
+                        "weight": -50,
+                        "detail": clean_bot_qq,
+                    }
+                )
+            elif norm_bot_name:
+                if w_members:
+                    for mem in w_members:
+                        if _norm(mem.get("nick")) == norm_bot_name:
+                            bot_member = mem
+                            break
+                elif isinstance(w_probe, dict):
+                    probed_mem = w_probe.get("member")
+                    if (
+                        isinstance(probed_mem, dict)
+                        and _norm(probed_mem.get("nick")) == norm_bot_name
+                    ):
+                        bot_member = probed_mem
+                if bot_member is not None:
+                    score += 30
+                    msg = f"群内存在同名 Bot ({bot_member.get('uin')})"
+                    reasons.append(msg)
+                    checks.append(
+                        {
+                            "key": "bot_presence",
+                            "label": "同名 Bot 在群",
+                            "status": "pass",
+                            "weight": 30,
+                            "detail": str(bot_member.get("uin") or ""),
+                        }
+                    )
 
             # 2. Bot join timestamp alignment.
             if bot_member is not None and og.bot_joined_at:
@@ -790,7 +850,12 @@ def match_groups_automatically(
                 )
 
             # 6. Member count consistency.
-            web_cnt = len(w_members) if w_members else w_profile.get("member_count")
+            probe_cnt = w_probe.get("count") if isinstance(w_probe, dict) else None
+            web_cnt = (
+                len(w_members)
+                if w_members
+                else (probe_cnt or w_profile.get("member_count"))
+            )
             if og.member_count is not None and web_cnt:
                 diff = abs(int(og.member_count) - int(web_cnt))
                 if diff == 0:

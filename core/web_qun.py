@@ -740,6 +740,90 @@ class WebQunManager:
             "pages": pages,
         }
 
+    async def probe_group_for_member(
+        self, group_qq: str, keyword: str
+    ) -> dict[str, Any]:
+        """Probe one group with ``search_group_members(key=...)`` in a single request.
+
+        Returns exact group member count and whether a specific Bot QQ or nickname
+        is present in the group without paginating the entire member roster.
+
+        Args:
+            group_qq: Numeric QQ group number.
+            keyword: Target Bot QQ number or nickname to search for.
+
+        Returns:
+            Dictionary with ``group_qq``, ``count``, ``max_count``, ``searched_key``,
+            ``searched_by_uin``, and ``member`` (matching member dict or None).
+        """
+        clean_gc = str(group_qq or "").strip()
+        clean_key = str(keyword or "").strip()
+        if not clean_gc.isdigit():
+            raise WebQunError("群号必须为纯数字。")
+        if not clean_key:
+            raise WebQunError("检索关键字不能为空。")
+
+        data = await self._post_qun_form(
+            QUN_MEMBERS_URL,
+            {
+                "gc": clean_gc,
+                "st": "0",
+                "end": "20",
+                "sort": "0",
+                "key": clean_key,
+            },
+        )
+        total_count: int | None = None
+        if data.get("count") is not None:
+            try:
+                total_count = int(data["count"])
+            except (TypeError, ValueError):
+                total_count = None
+        max_count: int | None = None
+        if data.get("max_count") is not None:
+            try:
+                max_count = int(data["max_count"])
+            except (TypeError, ValueError):
+                max_count = None
+
+        searched_by_uin = clean_key.isdigit()
+        norm_key = clean_key.lower()
+        matched_member: dict[str, Any] | None = None
+        raw_mems = data.get("mems")
+        if isinstance(raw_mems, list):
+            for mem in raw_mems:
+                if not isinstance(mem, dict):
+                    continue
+                uin = str(mem.get("uin") or "").strip()
+                if not uin:
+                    continue
+                nick = _unescape_text(mem.get("nick"))
+                card = _unescape_text(mem.get("card"))
+                is_match = (
+                    uin == clean_key
+                    if searched_by_uin
+                    else nick.lower() == norm_key or card.lower() == norm_key
+                )
+                if is_match:
+                    matched_member = {
+                        "uin": uin,
+                        "nick": nick,
+                        "card": card,
+                        "role": int(mem.get("role", 2) or 2),
+                        "join_time": int(mem.get("join_time", 0) or 0),
+                        "last_speak_time": int(mem.get("last_speak_time", 0) or 0),
+                    }
+                    break
+
+        return {
+            "group_qq": clean_gc,
+            "count": total_count,
+            "max_count": max_count,
+            "searched_key": clean_key,
+            "searched_by_uin": searched_by_uin,
+            "member": matched_member,
+        }
+
     async def fetch_friend_list(self) -> list[dict[str, Any]]:
         """Fetch the logged-in QQ account's friend list via ``qun_mgr/get_friend_list``.
 

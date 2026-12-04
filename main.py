@@ -10,6 +10,7 @@ Provides:
 
 from __future__ import annotations
 
+import asyncio
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -37,7 +38,7 @@ from .core.official_client import OfficialAPIClient, parse_rfc3339_to_unix
 from .core.page_api import PLUGIN_NAME, QQOfficialPlusPageAPI
 from .core.public_api import QQOfficialPlusPublicAPI
 from .core.storage import MappingStore
-from .core.web_qun import WebQunManager
+from .core.web_qun import WebQunError, WebQunManager
 
 USER_INFO_CACHE_TTL_SEC = 3600
 
@@ -51,7 +52,7 @@ def _read_plugin_version() -> str:
                 return line.partition(":")[2].strip()
     except OSError:
         pass
-    return "0.2.0"
+    return "0.2.1"
 
 
 @register(
@@ -317,6 +318,153 @@ class QQOfficialPlusPlugin(Star):
         )
         return updated, info_res, state_res
 
+    async def build_group_auto_match_preview(
+        self, appid: str, *, refresh_official: bool = False
+    ) -> dict[str, Any]:
+        """Build unified ``group_openid <-> group_qq`` verification suggestions.
+
+        Automatically ensures Bot QQ/profile and official group metadata are populated,
+        and performs lightweight single-request ``search_group_members(key=bot_qq)``
+        probes on candidate web groups that do not yet have full member snapshots.
+
+        Args:
+            appid: Official Bot AppID.
+            refresh_official: Force-refresh ``/info`` and ``/bot_state`` for all groups.
+
+        Returns:
+            Dictionary returned by ``match_groups_automatically``.
+        """
+        bot = await self.store.get_bot(appid)
+        is_online = self.resolver.find_adapter(appid) is not None
+        if is_online and (bot is None or not bot.bot_qq or not bot.bot_name):
+            with suppress(Exception):
+                updated_bot, _ = await self.refresh_bot_profile(appid)
+                if updated_bot is not None:
+                    bot = updated_bot
+
+        groups = await self.store.list_groups(appid)
+        if is_online and groups:
+            refreshed_any = False
+            for grp in groups:
+                need_meta = (
+                    refresh_official
+                    or not grp.group_name
+                    or grp.member_count is None
+                    or grp.bot_joined_at is None
+                )
+                if need_meta:
+                    with suppress(Exception):
+                        updated_grp, _, _ = await self.refresh_group_official_metadata(
+                            appid, grp.group_openid, force=refresh_official
+                        )
+                        if updated_grp is not None:
+                            refreshed_any = True
+            if refreshed_any:
+                groups = await self.store.list_groups(appid)
+
+        web_groups = self.web_qun.get_cached_group_list()
+        web_logged_in = self.web_qun.get_session_status()["logged_in"]
+        if not web_groups and web_logged_in:
+            try:
+                web_groups = await self.web_qun.fetch_group_list()
+            except WebQunError as exc:
+                logger.warning(
+                    "Failed to refresh web group list for auto-match: %s", exc
+                )
+
+        snapshots = await self.store.list_web_snapshot_summaries()
+        web_profiles = await self.store.list_web_group_profiles()
+        web_members_by_group: dict[str, list[dict[str, Any]]] = {}
+        for snap in snapshots:
+            gc = snap["group_qq"]
+            web_members_by_group[gc] = await self.store.list_web_group_members(gc)
+
+        # Probe candidate web groups without full snapshots using a single
+        # search_group_members(key=bot_qq) request so bot presence, join time,
+        # admin role, and exact member count verify immediately.
+        bot_probe_by_group: dict[str, dict[str, Any]] = {}
+        probe_key = (bot.bot_qq if bot else "") or (bot.bot_name if bot else "")
+        if web_logged_in and probe_key and web_groups and groups:
+            official_names = {
+                str(g.group_name or "").strip().lower()
+                for g in groups
+                if str(g.group_name or "").strip()
+            }
+            priority_gcs: list[dict[str, Any]] = []
+            other_gcs: list[dict[str, Any]] = []
+            for wg in web_groups:
+                gc = str(wg.get("group_qq") or "").strip()
+                if not gc or not gc.isdigit() or gc in web_members_by_group:
+                    continue
+                wg_name = str(wg.get("group_name") or "").strip().lower()
+                if wg_name and any(
+                    wg_name == on or (len(on) >= 2 and (on in wg_name or wg_name in on))
+                    for on in official_names
+                ):
+                    priority_gcs.append(wg)
+                else:
+                    other_gcs.append(wg)
+
+            other_gcs.sort(
+                key=lambda item: (
+                    0
+                    if item.get("relation") == "create"
+                    else (1 if item.get("relation") == "manage" else 2)
+                )
+            )
+            targets = [*priority_gcs, *other_gcs][:30]
+            if targets:
+                sem = asyncio.Semaphore(5)
+
+                async def _probe_one(wg_item: dict[str, Any]) -> None:
+                    gc_val = str(wg_item.get("group_qq") or "").strip()
+                    async with sem:
+                        try:
+                            res = await self.web_qun.probe_group_for_member(
+                                gc_val, probe_key
+                            )
+                            bot_probe_by_group[gc_val] = res
+                            await self.store.upsert_web_group_profile(
+                                gc_val,
+                                group_name=str(wg_item.get("group_name") or "") or None,
+                                owner_qq=str(wg_item.get("owner") or "") or None,
+                                member_count=res.get("count"),
+                                max_member_count=res.get("max_count"),
+                            )
+                        except WebQunError as exc:
+                            logger.debug(
+                                "Lightweight Bot probe failed for group %s: %s",
+                                gc_val,
+                                exc,
+                            )
+
+                await asyncio.gather(*(_probe_one(wg) for wg in targets))
+                if bot_probe_by_group:
+                    web_profiles = await self.store.list_web_group_profiles()
+
+        observed_by_group: dict[str, list[dict[str, Any]]] = {}
+        for grp in groups:
+            observed_by_group[
+                grp.group_openid
+            ] = await self.store.list_observed_members(appid, grp.group_openid)
+        confirmed_records = await self.store.export_user_mappings(appid)
+        confirmed_qq_by_openid = {
+            rec.openid: rec.qq
+            for rec in confirmed_records
+            if rec.status == "confirmed" and rec.qq
+        }
+        return match_groups_automatically(
+            groups,
+            web_groups,
+            bot_qq=bot.bot_qq if bot else "",
+            bot_name=bot.bot_name if bot else "",
+            web_members_by_group=web_members_by_group,
+            web_profiles_by_group=web_profiles,
+            observed_by_group=observed_by_group,
+            confirmed_qq_by_openid=confirmed_qq_by_openid,
+            bot_probe_by_group=bot_probe_by_group,
+        )
+
     async def auto_pair_high_confidence_groups(self, appid: str) -> int:
         """Automatically pair unpaired official groups with high/verified web matches.
 
@@ -329,37 +477,13 @@ class QQOfficialPlusPlugin(Star):
         groups = await self.store.list_groups(appid)
         if not any(not grp.group_qq for grp in groups):
             return 0
-        bot = await self.store.get_bot(appid)
         web_groups = self.web_qun.get_cached_group_list()
         snapshots = await self.store.list_web_snapshot_summaries()
         if not web_groups and not snapshots:
             return 0
 
-        web_profiles = await self.store.list_web_group_profiles()
-        web_members_by_group: dict[str, list[dict[str, Any]]] = {}
-        for snap in snapshots:
-            gc = snap["group_qq"]
-            web_members_by_group[gc] = await self.store.list_web_group_members(gc)
-        observed_by_group: dict[str, list[dict[str, Any]]] = {}
-        for grp in groups:
-            observed_by_group[
-                grp.group_openid
-            ] = await self.store.list_observed_members(appid, grp.group_openid)
-        confirmed_records = await self.store.export_user_mappings(appid)
-        confirmed_qq_by_openid = {
-            rec.openid: rec.qq
-            for rec in confirmed_records
-            if rec.status == "confirmed" and rec.qq
-        }
-        preview = match_groups_automatically(
-            groups,
-            web_groups,
-            bot_qq=bot.bot_qq if bot else "",
-            bot_name=bot.bot_name if bot else "",
-            web_members_by_group=web_members_by_group,
-            web_profiles_by_group=web_profiles,
-            observed_by_group=observed_by_group,
-            confirmed_qq_by_openid=confirmed_qq_by_openid,
+        preview = await self.build_group_auto_match_preview(
+            appid, refresh_official=False
         )
         paired = 0
         for item in preview.get("suggestions", []):

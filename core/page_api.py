@@ -6,11 +6,10 @@ import asyncio
 from contextlib import suppress
 from typing import Any
 
-from astrbot.api import logger
 from astrbot.api.web import error_response, json_response, request
 
 from .avatar import official_avatar_url
-from .matcher import match_group_members, match_groups_automatically
+from .matcher import match_group_members
 from .models import PluginSettings, settings_to_dict
 from .official_client import parse_rfc3339_to_unix
 from .web_qun import WebQunAuthExpiredError, WebQunError
@@ -998,126 +997,8 @@ class QQOfficialPlusPageAPI:
         refresh_official = bool(body.get("refresh_official", False))
         if not appid:
             return error_response("缺少 appid", status_code=400)
-
-        bot = await self.plugin.store.get_bot(appid)
-        groups = await self.plugin.store.list_groups(appid)
-
-        # Optionally refresh live group info & bot_state for groups missing metadata.
-        if refresh_official and self.plugin.resolver.find_adapter(appid) is not None:
-            refreshed: list[Any] = []
-            for grp in groups:
-                info_res = await self.plugin.official_client.get_group_info(
-                    appid, grp.group_openid
-                )
-                state_res = await self.plugin.official_client.get_group_bot_state(
-                    appid, grp.group_openid
-                )
-                g_name = (
-                    str(info_res.data.get("group_name") or "").strip()
-                    if info_res.ok and isinstance(info_res.data, dict)
-                    else None
-                )
-                raw_cnt = (
-                    info_res.data.get(
-                        "group_member_num", info_res.data.get("member_count")
-                    )
-                    if info_res.ok and isinstance(info_res.data, dict)
-                    else None
-                )
-                g_cnt = _parse_int(raw_cnt, -1) if raw_cnt is not None else None
-                if g_cnt == -1:
-                    g_cnt = None
-                is_admin = (
-                    _extract_bot_is_admin(state_res.data) if state_res.ok else None
-                )
-                b_joined = (
-                    parse_rfc3339_to_unix(
-                        state_res.data.get("joined_at")
-                        or state_res.data.get("join_time")
-                    )
-                    if state_res.ok and isinstance(state_res.data, dict)
-                    else None
-                )
-                g_memo = (
-                    str(info_res.data.get("group_finger_memo") or "").strip()
-                    if info_res.ok
-                    and isinstance(info_res.data, dict)
-                    and "group_finger_memo" in info_res.data
-                    else None
-                )
-                g_class = (
-                    str(info_res.data.get("group_class_text") or "").strip()
-                    if info_res.ok
-                    and isinstance(info_res.data, dict)
-                    and "group_class_text" in info_res.data
-                    else None
-                )
-                g_tags = (
-                    [
-                        str(t).strip()
-                        for t in info_res.data["group_tags"]
-                        if str(t).strip()
-                    ]
-                    if info_res.ok
-                    and isinstance(info_res.data, dict)
-                    and isinstance(info_res.data.get("group_tags"), list)
-                    else None
-                )
-                refreshed.append(
-                    await self.plugin.store.upsert_group(
-                        appid,
-                        grp.group_openid,
-                        group_name=g_name or None,
-                        member_count=g_cnt,
-                        bot_is_admin=is_admin,
-                        group_finger_memo=g_memo,
-                        group_class_text=g_class,
-                        group_tags=g_tags,
-                        bot_joined_at=b_joined,
-                    )
-                )
-            groups = refreshed
-
-        web_groups = self.plugin.web_qun.get_cached_group_list()
-        if not web_groups and self.plugin.web_qun.get_session_status()["logged_in"]:
-            try:
-                web_groups = await self.plugin.web_qun.fetch_group_list()
-            except WebQunError as exc:
-                logger.warning(
-                    "Failed to refresh web group list for auto-match: %s", exc
-                )
-
-        snapshots = await self.plugin.store.list_web_snapshot_summaries()
-        web_profiles_by_group = await self.plugin.store.list_web_group_profiles()
-        web_members_by_group: dict[str, list[dict[str, Any]]] = {}
-        for snap in snapshots:
-            gc = snap["group_qq"]
-            web_members_by_group[gc] = await self.plugin.store.list_web_group_members(
-                gc
-            )
-
-        observed_by_group: dict[str, list[dict[str, Any]]] = {}
-        for grp in groups:
-            observed_by_group[
-                grp.group_openid
-            ] = await self.plugin.store.list_observed_members(appid, grp.group_openid)
-
-        confirmed_records = await self.plugin.store.export_user_mappings(appid)
-        confirmed_qq_by_openid = {
-            rec.openid: rec.qq
-            for rec in confirmed_records
-            if rec.status == "confirmed" and rec.qq
-        }
-
-        preview = match_groups_automatically(
-            groups,
-            web_groups,
-            bot_qq=bot.bot_qq if bot else "",
-            bot_name=bot.bot_name if bot else "",
-            web_members_by_group=web_members_by_group,
-            web_profiles_by_group=web_profiles_by_group,
-            observed_by_group=observed_by_group,
-            confirmed_qq_by_openid=confirmed_qq_by_openid,
+        preview = await self.plugin.build_group_auto_match_preview(
+            appid, refresh_official=refresh_official
         )
         return json_response(preview)
 
