@@ -1,0 +1,13 @@
+.vscode/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend dependencies & build cache (keep pages/dashboard build output tracked)
+frontend/node_modules/
+frontend/package-lock.json
+frontend/.vite/

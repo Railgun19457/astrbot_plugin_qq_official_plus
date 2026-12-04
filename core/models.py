@@ -1,0 +1,221 @@
+"""Shared data models and settings for astrbot_plugin_qq_official_plus."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(slots=True)
+class OfficialAPIResult:
+    """Standardized response envelope for QQ Official API v2 and public API calls.
+
+    Attributes:
+        ok: Whether the operation succeeded.
+        code: Normalized plugin status code such as ``ok``, ``no_permission``,
+            ``group_permission_disabled``, ``platform_not_found``, or ``api_error``.
+        message: Human-readable status or error message.
+        data: Parsed payload returned by the operation.
+        http_status: Upstream HTTP status code when an HTTP call was made.
+        qq_code: Raw Tencent business error code when present.
+        trace_id: Upstream Tencent trace ID header when present.
+    """
+
+    ok: bool
+    code: str
+    message: str = ""
+    data: Any = None
+    http_status: int | None = None
+    qq_code: int | None = None
+    trace_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the result into a plain JSON-friendly dictionary.
+
+        Returns:
+            Dictionary representation of all public result fields.
+        """
+        return {
+            "ok": self.ok,
+            "code": self.code,
+            "message": self.message,
+            "data": self.data,
+            "http_status": self.http_status,
+            "qq_code": self.qq_code,
+            "trace_id": self.trace_id,
+        }
+
+
+@dataclass(slots=True)
+class BotInstanceInfo:
+    """Runtime and registry summary for one discovered QQ Official bot instance."""
+
+    appid: str
+    platform_id: str
+    adapter_type: str
+    online: bool = False
+    bot_name: str = ""
+    bot_avatar: str = ""
+    bot_qq: str = ""
+    updated_at: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize instance info to a dictionary.
+
+        Returns:
+            Plain dictionary for Page and public API consumers.
+        """
+        return {
+            "appid": self.appid,
+            "platform_id": self.platform_id,
+            "adapter_type": self.adapter_type,
+            "online": self.online,
+            "bot_name": self.bot_name,
+            "bot_avatar": self.bot_avatar,
+            "bot_qq": self.bot_qq,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(slots=True)
+class UserMappingRecord:
+    """Stored OpenID-to-QQ mapping entry scoped by AppID."""
+
+    appid: str
+    openid: str
+    qq: str
+    status: str = "confirmed"
+    source: str = "manual"
+    confidence: float = 1.0
+    nickname: str = ""
+    group_card: str = ""
+    remark: str = ""
+    confirmed_at: int | None = None
+    updated_at: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize mapping record to a dictionary.
+
+        Returns:
+            Plain dictionary representation of the user mapping.
+        """
+        return {
+            "appid": self.appid,
+            "openid": self.openid,
+            "qq": self.qq,
+            "status": self.status,
+            "source": self.source,
+            "confidence": self.confidence,
+            "nickname": self.nickname,
+            "group_card": self.group_card,
+            "remark": self.remark,
+            "confirmed_at": self.confirmed_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(slots=True)
+class GroupMappingRecord:
+    """Stored group_openid-to-group_qq pairing entry scoped by AppID."""
+
+    appid: str
+    group_openid: str
+    group_qq: str = ""
+    group_name: str = ""
+    member_count: int | None = None
+    bot_is_admin: bool | None = None
+    source: str = "event"
+    last_seen_at: int = 0
+    updated_at: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize group mapping record to a dictionary.
+
+        Returns:
+            Plain dictionary representation of the group mapping.
+        """
+        return {
+            "appid": self.appid,
+            "group_openid": self.group_openid,
+            "group_qq": self.group_qq,
+            "group_name": self.group_name,
+            "member_count": self.member_count,
+            "bot_is_admin": self.bot_is_admin,
+            "source": self.source,
+            "last_seen_at": self.last_seen_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(slots=True)
+class PluginSettings:
+    """Parsed plugin settings loaded from AstrBot configuration."""
+
+    llm_inject_mode: str = "follow_identifier"
+    llm_inject_temp_only: bool = False
+    llm_inject_include_group_qq: bool = True
+    llm_inject_include_mentions: bool = False
+    llm_inject_group_whitelist: list[str] = field(default_factory=list)
+    llm_inject_group_blacklist: list[str] = field(default_factory=list)
+    record_groups_from_events: bool = True
+    record_members_from_events: bool = True
+    join_time_tolerance_seconds: int = 5
+    auto_confirm_exact_join_time: bool = False
+    request_timeout_sec: int = 15
+    qr_poll_timeout_sec: int = 180
+
+
+def load_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
+    """Parse raw AstrBot plugin configuration into strongly typed settings.
+
+    Args:
+        raw: Raw configuration mapping provided by AstrBot, or None.
+
+    Returns:
+        Normalized ``PluginSettings`` instance with safe fallback defaults.
+    """
+    cfg = raw if isinstance(raw, Mapping) else {}
+    llm = cfg.get("llm_inject") if isinstance(cfg.get("llm_inject"), Mapping) else {}
+    obs = cfg.get("observer") if isinstance(cfg.get("observer"), Mapping) else {}
+    match = cfg.get("matching") if isinstance(cfg.get("matching"), Mapping) else {}
+    web = cfg.get("web_login") if isinstance(cfg.get("web_login"), Mapping) else {}
+
+    mode = str(llm.get("mode") or "follow_identifier").strip()
+    if mode not in {"follow_identifier", "always", "disabled"}:
+        mode = "follow_identifier"
+
+    def _str_list(value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        return [str(item).strip() for item in value if str(item).strip()]
+
+    def _bounded_int(value: Any, default: int, low: int, high: int) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, parsed))
+
+    return PluginSettings(
+        llm_inject_mode=mode,
+        llm_inject_temp_only=bool(llm.get("temp_only", False)),
+        llm_inject_include_group_qq=bool(llm.get("include_group_qq", True)),
+        llm_inject_include_mentions=bool(llm.get("include_mentions", False)),
+        llm_inject_group_whitelist=_str_list(llm.get("group_whitelist")),
+        llm_inject_group_blacklist=_str_list(llm.get("group_blacklist")),
+        record_groups_from_events=bool(obs.get("record_groups_from_events", True)),
+        record_members_from_events=bool(obs.get("record_members_from_events", True)),
+        join_time_tolerance_seconds=_bounded_int(
+            match.get("join_time_tolerance_seconds", 5), 5, 0, 3600
+        ),
+        auto_confirm_exact_join_time=bool(
+            match.get("auto_confirm_exact_join_time", False)
+        ),
+        request_timeout_sec=_bounded_int(
+            web.get("request_timeout_sec", 15), 15, 3, 120
+        ),
+        qr_poll_timeout_sec=_bounded_int(
+            web.get("qr_poll_timeout_sec", 180), 180, 30, 600
+        ),
+    )

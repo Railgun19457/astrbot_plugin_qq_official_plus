@@ -1,0 +1,621 @@
+<template>
+  <div>
+    <div class="stats-grid">
+      <div class="kpi-card">
+        <div class="kpi-card__label">已确认映射</div>
+        <div class="kpi-card__value">{{ stats.confirmed_mappings }}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-card__label">待确认候选</div>
+        <div class="kpi-card__value">{{ stats.candidate_mappings }}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-card__label">已登记 / 已配对群</div>
+        <div class="kpi-card__value">
+          {{ stats.paired_groups }} / {{ stats.total_groups }}
+        </div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-card__label">已缓存网页群快照</div>
+        <div class="kpi-card__value">{{ stats.web_synced_groups }}</div>
+      </div>
+    </div>
+
+    <div class="section-toolbar">
+      <div>
+        <h2 class="section-title">身份映射表</h2>
+        <div class="section-subtitle">
+          共 {{ total }} 条记录 · 第 {{ page }} / {{ totalPages }} 页（按 AppID 隔离）
+        </div>
+      </div>
+
+      <div class="toolbar-controls">
+        <div class="range-switch" role="group">
+          <button
+            v-for="opt in statusOptions"
+            :key="opt.value"
+            type="button"
+            class="range-chip"
+            :class="{ active: filters.status === opt.value }"
+            @click="selectStatus(opt.value)"
+          >
+            {{ opt.title }}
+          </button>
+        </div>
+
+        <button
+          v-if="stats.candidate_mappings > 0"
+          type="button"
+          class="action-btn"
+          :disabled="busy"
+          @click="confirmHighConfidence"
+        >
+          <v-icon icon="$checkAll" size="16" />
+          <span>确认高置信候选</span>
+        </button>
+
+        <button type="button" class="action-btn" @click="openImportDialog">
+          <v-icon icon="$upload" size="16" />
+          <span>导入</span>
+        </button>
+
+        <button type="button" class="action-btn" @click="exportJson">
+          <v-icon icon="$download" size="16" />
+          <span>导出</span>
+        </button>
+
+        <button
+          type="button"
+          class="action-btn action-btn--primary"
+          @click="openEditDialog(null)"
+        >
+          <v-icon icon="$plus" size="16" />
+          <span>手动新增</span>
+        </button>
+      </div>
+    </div>
+
+    <section class="panel-card">
+      <div class="filter-row">
+        <div class="filter-row__search">
+          <v-text-field
+            v-model="filters.keyword"
+            placeholder="搜索 OpenID / QQ 号 / 昵称 / 群名片 / 备注"
+            prepend-inner-icon="$search"
+            density="compact"
+            variant="outlined"
+            hide-details
+            clearable
+            @keyup.enter="search"
+            @click:clear="search"
+          />
+        </div>
+        <button type="button" class="action-btn" @click="search">搜索</button>
+      </div>
+
+      <div v-if="loading && !items.length" class="loading-wrap">
+        <v-progress-circular indeterminate color="primary" />
+      </div>
+
+      <div v-else class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>OpenID</th>
+              <th>QQ 号</th>
+              <th>状态</th>
+              <th>昵称 / 群名片</th>
+              <th>来源 / 置信度</th>
+              <th>备注</th>
+              <th>更新时间</th>
+              <th class="text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!items.length">
+              <td colspan="8" class="empty-cell">
+                {{ loading ? "加载中…" : "暂无映射记录，可点击右上角「手动新增」或在「群配对与同步」中导入" }}
+              </td>
+            </tr>
+            <tr v-for="row in items" :key="row.openid">
+              <td>
+                <div class="id-cell">
+                  <span class="mono" :title="row.openid">{{ shortId(row.openid) }}</span>
+                  <button
+                    type="button"
+                    class="icon-mini"
+                    title="复制完整 OpenID"
+                    @click="copyText(row.openid)"
+                  >
+                    <v-icon icon="$copy" size="14" />
+                  </button>
+                </div>
+              </td>
+              <td class="mono font-weight-medium">{{ row.qq }}</td>
+              <td>
+                <span
+                  class="status-pill"
+                  :class="row.status === 'confirmed' ? 'status-pill--ok' : 'status-pill--warn'"
+                >
+                  {{ row.status === "confirmed" ? "已确认" : "待确认" }}
+                </span>
+              </td>
+              <td>
+                <div>{{ row.nickname || "—" }}</div>
+                <div v-if="row.group_card" class="cell-sub">
+                  名片: {{ row.group_card }}
+                </div>
+              </td>
+              <td>
+                <div>{{ sourceLabel(row.source) }}</div>
+                <div class="cell-sub mono">{{ Math.round((row.confidence || 0) * 100) }}%</div>
+              </td>
+              <td>{{ row.remark || "—" }}</td>
+              <td class="mono cell-sub">{{ formatTime(row.updated_at) }}</td>
+              <td class="text-right">
+                <div class="row-actions">
+                  <button
+                    v-if="row.status !== 'confirmed'"
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    @click="confirmOne(row)"
+                  >
+                    <v-icon icon="$check" size="14" />
+                    <span>确认</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    @click="openEditDialog(row)"
+                  >
+                    <v-icon icon="$edit" size="14" />
+                    <span>编辑</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    @click="removeOne(row)"
+                  >
+                    <v-icon icon="$delete" size="14" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-if="totalPages > 1" class="pager-bar">
+        <button
+          type="button"
+          class="action-btn action-btn--sm"
+          :disabled="page <= 1"
+          @click="goPage(page - 1)"
+        >
+          上一页
+        </button>
+        <span class="mono cell-sub">{{ page }} / {{ totalPages }}</span>
+        <button
+          type="button"
+          class="action-btn action-btn--sm"
+          :disabled="page >= totalPages"
+          @click="goPage(page + 1)"
+        >
+          下一页
+        </button>
+      </div>
+    </section>
+
+    <!-- Add / Edit Dialog -->
+    <v-dialog v-model="editDialog.open" max-width="520">
+      <v-card>
+        <v-card-title class="text-h3 pa-4 pb-0 pl-6">
+          {{ editDialog.isNew ? "新增身份映射" : "编辑身份映射" }}
+        </v-card-title>
+        <v-card-text class="pt-4">
+          <v-text-field
+            v-model="editDialog.form.openid"
+            label="用户 OpenID"
+            :disabled="!editDialog.isNew"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          />
+          <v-text-field
+            v-model="editDialog.form.qq"
+            label="真实 QQ 号"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          />
+          <v-select
+            v-model="editDialog.form.status"
+            label="状态"
+            :items="[
+              { title: '已确认（可供插件和聊天注入使用）', value: 'confirmed' },
+              { title: '待确认候选', value: 'candidate' },
+            ]"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          />
+          <v-text-field
+            v-model="editDialog.form.nickname"
+            label="QQ 昵称（可选）"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          />
+          <v-text-field
+            v-model="editDialog.form.group_card"
+            label="群名片（可选）"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          />
+          <v-text-field
+            v-model="editDialog.form.remark"
+            label="备注（可选）"
+            variant="outlined"
+            density="comfortable"
+          />
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer />
+          <v-btn variant="text" @click="editDialog.open = false">取消</v-btn>
+          <v-btn variant="tonal" color="primary" :loading="busy" @click="saveEdit">
+            保存
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- Batch Import Dialog -->
+    <v-dialog v-model="importDialog.open" max-width="620">
+      <v-card>
+        <v-card-title class="text-h3 pa-4 pb-0 pl-6">批量导入映射 (JSON)</v-card-title>
+        <v-card-text class="pt-4">
+          <div class="cell-sub mb-2">
+            支持粘贴对象数组或导出的 JSON（每项包含 openid、qq，可选 status / nickname / remark）。
+          </div>
+          <v-textarea
+            v-model="importDialog.text"
+            rows="8"
+            variant="outlined"
+            placeholder='[{"openid": "CA24BFB0...", "qq": "1655889660", "status": "confirmed"}]'
+          />
+          <v-checkbox
+            v-model="importDialog.overwriteConfirmed"
+            label="允许覆盖已有「已确认」映射"
+            density="compact"
+            hide-details
+          />
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer />
+          <v-btn variant="text" @click="importDialog.open = false">取消</v-btn>
+          <v-btn variant="tonal" color="primary" :loading="busy" @click="submitImport">
+            执行导入
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+  </div>
+</template>
+
+<script setup>
+import { computed, reactive, ref, watch } from "vue";
+import { apiGet, apiPost } from "../api";
+import { formatTime } from "../i18n";
+
+const props = defineProps({
+  appid: { type: String, required: true },
+  refreshKey: { type: Number, default: 0 },
+});
+const emit = defineEmits(["toast"]);
+
+const loading = ref(false);
+const busy = ref(false);
+const items = ref([]);
+const total = ref(0);
+const page = ref(1);
+const pageSize = 20;
+const stats = reactive({
+  confirmed_mappings: 0,
+  candidate_mappings: 0,
+  total_groups: 0,
+  paired_groups: 0,
+  web_synced_groups: 0,
+});
+
+const filters = reactive({ status: "all", keyword: "" });
+const statusOptions = [
+  { title: "全部", value: "all" },
+  { title: "已确认", value: "confirmed" },
+  { title: "待确认", value: "candidate" },
+];
+
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)));
+
+const editDialog = reactive({
+  open: false,
+  isNew: true,
+  form: {
+    openid: "",
+    qq: "",
+    status: "confirmed",
+    nickname: "",
+    group_card: "",
+    remark: "",
+  },
+});
+
+const importDialog = reactive({
+  open: false,
+  text: "",
+  overwriteConfirmed: false,
+});
+
+function shortId(value) {
+  const s = String(value || "");
+  return s.length > 16 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s;
+}
+
+function sourceLabel(src) {
+  const map = {
+    manual: "手动录入",
+    official_members_sync: "官机对表",
+    event_match: "事件匹配",
+    import: "批量导入",
+    plugin: "插件写入",
+  };
+  return map[src] || src || "未知";
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    emit("toast", "已复制到剪贴板", "success");
+  } catch {
+    emit("toast", "当前环境不支持剪贴板写入", "warning");
+  }
+}
+
+async function load() {
+  loading.value = true;
+  try {
+    const res = await apiGet("page/mappings", {
+      appid: props.appid,
+      status: filters.status,
+      keyword: filters.keyword,
+      page: page.value,
+      page_size: pageSize,
+    });
+    items.value = res.items || [];
+    total.value = res.total || 0;
+    Object.assign(stats, res.stats || {});
+  } catch (error) {
+    emit("toast", error?.message || "加载映射失败", "error");
+  } finally {
+    loading.value = false;
+  }
+}
+
+function selectStatus(status) {
+  filters.status = status;
+  page.value = 1;
+  load();
+}
+
+function search() {
+  page.value = 1;
+  load();
+}
+
+function goPage(nextPage) {
+  page.value = nextPage;
+  load();
+}
+
+function openEditDialog(row) {
+  if (row) {
+    editDialog.isNew = false;
+    editDialog.form = {
+      openid: row.openid,
+      qq: row.qq,
+      status: row.status,
+      nickname: row.nickname || "",
+      group_card: row.group_card || "",
+      remark: row.remark || "",
+    };
+  } else {
+    editDialog.isNew = true;
+    editDialog.form = {
+      openid: "",
+      qq: "",
+      status: "confirmed",
+      nickname: "",
+      group_card: "",
+      remark: "",
+    };
+  }
+  editDialog.open = true;
+}
+
+async function saveEdit() {
+  busy.value = true;
+  try {
+    await apiPost("page/mappings/upsert", {
+      appid: props.appid,
+      ...editDialog.form,
+    });
+    editDialog.open = false;
+    emit("toast", "映射已保存", "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "保存失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function confirmOne(row) {
+  busy.value = true;
+  try {
+    await apiPost("page/mappings/confirm", {
+      appid: props.appid,
+      openid: row.openid,
+    });
+    emit("toast", `已确认 ${row.qq}`, "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "确认失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function confirmHighConfidence() {
+  busy.value = true;
+  try {
+    const res = await apiPost("page/mappings/confirm-high", {
+      appid: props.appid,
+      min_confidence: 0.9,
+    });
+    emit("toast", `已批量确认 ${res.confirmed_count || 0} 条高置信候选`, "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "批量确认失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function removeOne(row) {
+  busy.value = true;
+  try {
+    await apiPost("page/mappings/delete", {
+      appid: props.appid,
+      openid: row.openid,
+    });
+    emit("toast", "已删除映射", "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "删除失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+function openImportDialog() {
+  importDialog.text = "";
+  importDialog.overwriteConfirmed = false;
+  importDialog.open = true;
+}
+
+async function submitImport() {
+  let parsed;
+  try {
+    parsed = JSON.parse(importDialog.text);
+  } catch {
+    emit("toast", "JSON 格式不正确", "error");
+    return;
+  }
+  const rows = Array.isArray(parsed) ? parsed : parsed?.items;
+  if (!Array.isArray(rows) || !rows.length) {
+    emit("toast", "未在 JSON 中找到可导入的数组", "warning");
+    return;
+  }
+  busy.value = true;
+  try {
+    const res = await apiPost("page/mappings/import", {
+      appid: props.appid,
+      items: rows,
+      overwrite_confirmed: importDialog.overwriteConfirmed,
+    });
+    importDialog.open = false;
+    emit(
+      "toast",
+      `导入完成：成功 ${res.imported} 条，跳过 ${res.skipped} 条`,
+      "success",
+    );
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "导入失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function exportJson() {
+  try {
+    const res = await apiGet("page/mappings/export", { appid: props.appid });
+    const text = JSON.stringify(res, null, 2);
+    const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `qq-official-mappings-${props.appid}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    emit("toast", `已导出 ${res.count || 0} 条记录`, "success");
+  } catch (error) {
+    emit("toast", error?.message || "导出失败", "error");
+  }
+}
+
+watch(() => [props.appid, props.refreshKey], load, { immediate: true });
+</script>
+
+<style scoped>
+.filter-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.filter-row__search {
+  flex: 1;
+  min-width: 240px;
+}
+
+.id-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.icon-mini {
+  border: none;
+  background: transparent;
+  color: var(--qop-muted);
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 4px;
+}
+
+.icon-mini:hover {
+  color: var(--qop-text);
+  background: var(--qop-soft);
+}
+
+.cell-sub {
+  font-size: 12px;
+  color: var(--qop-muted);
+}
+
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pager-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 14px;
+}
+</style>

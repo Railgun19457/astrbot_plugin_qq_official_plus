@@ -1,0 +1,978 @@
+<template>
+  <div>
+    <!-- Web Admin QR Session Card -->
+    <section class="panel-card mb-4">
+      <div class="section-toolbar mb-2">
+        <div>
+          <h2 class="section-title">管理员网页登录与真实群名单抓取</h2>
+          <div class="section-subtitle">
+            通过纯 HTTPS 扫码登录 qun.qq.com，抓取真实 QQ 号群名单；Cookie 仅存后端内存
+          </div>
+        </div>
+
+        <div class="toolbar-controls">
+          <span
+            class="status-pill"
+            :class="localWebSession.logged_in ? 'status-pill--ok' : 'status-pill--muted'"
+          >
+            <span
+              class="status-dot"
+              :class="localWebSession.logged_in ? 'status-dot--ok' : ''"
+            />
+            <span v-if="localWebSession.logged_in">
+              已登录 {{ localWebSession.account_nick || localWebSession.account_uin || "QQ 网页" }}
+              <template v-if="localWebSession.account_uin">
+                ({{ localWebSession.account_uin }})
+              </template>
+            </span>
+            <span v-else>未登录</span>
+          </span>
+
+          <button
+            type="button"
+            class="action-btn action-btn--primary"
+            @click="startQrLogin"
+          >
+            <v-icon icon="$qr" size="16" />
+            <span>{{ localWebSession.logged_in ? "重新扫码" : "扫码登录" }}</span>
+          </button>
+
+          <button
+            v-if="localWebSession.logged_in"
+            type="button"
+            class="action-btn"
+            :disabled="loadingWebGroups"
+            @click="fetchWebGroups"
+          >
+            <v-icon icon="$refresh" size="16" :class="{ 'spin-icon': loadingWebGroups }" />
+            <span>拉取管理员群列表</span>
+          </button>
+
+          <button
+            v-if="localWebSession.logged_in"
+            type="button"
+            class="action-btn"
+            @click="logoutWeb"
+          >
+            退出登录
+          </button>
+        </div>
+      </div>
+
+      <div v-if="webGroups.length" class="web-groups-bar mt-3">
+        <div class="web-groups-bar__select">
+          <v-select
+            v-model="selectedWebGroupQqs"
+            :items="webGroupSelectItems"
+            label="选择要抓取真实 QQ 成员名单的群（支持多选）"
+            multiple
+            chips
+            closable-chips
+            density="compact"
+            variant="outlined"
+            hide-details
+          />
+        </div>
+        <button
+          type="button"
+          class="action-btn action-btn--primary"
+          :disabled="syncingWeb || !selectedWebGroupQqs.length"
+          @click="syncSelectedWebMembers"
+        >
+          <v-icon icon="$sync" size="16" :class="{ 'spin-icon': syncingWeb }" />
+          <span>抓取所选群成员</span>
+        </button>
+      </div>
+
+      <div v-if="webSnapshots.length" class="snapshot-chips mt-3">
+        <span class="cell-sub">已缓存快照：</span>
+        <span
+          v-for="snap in webSnapshots"
+          :key="snap.group_qq"
+          class="status-pill status-pill--muted mono"
+        >
+          {{ snap.group_qq }} · {{ snap.member_count }}人
+        </span>
+      </div>
+    </section>
+
+    <!-- Official Groups List -->
+    <div class="section-toolbar">
+      <div>
+        <h2 class="section-title">官机群配对与成员对表</h2>
+        <div class="section-subtitle">
+          结合 Bot 在群列表中的 QQ 号、管理员身份、群名与人数自动匹配群号，再做成员对表预览
+        </div>
+      </div>
+
+      <div class="toolbar-controls">
+        <button
+          type="button"
+          class="action-btn"
+          :disabled="busy || !groups.length"
+          @click="openAutoMatchGroups"
+        >
+          <v-icon icon="$autofix" size="16" />
+          <span>自动匹配群号</span>
+        </button>
+
+        <button
+          type="button"
+          class="action-btn action-btn--primary"
+          @click="openGroupDialog(null)"
+        >
+          <v-icon icon="$plus" size="16" />
+          <span>登记群 OpenID</span>
+        </button>
+      </div>
+    </div>
+
+    <section class="panel-card">
+      <div v-if="loading && !groups.length" class="loading-wrap">
+        <v-progress-circular indeterminate color="primary" />
+      </div>
+      <div v-else class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>群 OpenID</th>
+              <th>群名称</th>
+              <th>配对 QQ 群号</th>
+              <th>Bot 群内状态</th>
+              <th>官机成员 / 观察数</th>
+              <th>网页快照</th>
+              <th class="text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!groups.length">
+              <td colspan="7" class="empty-cell">
+                暂无已登记的官机群。群内 @ 机器人后会自动登记，也可点击右上角手动登记 group_openid
+              </td>
+            </tr>
+            <tr v-for="grp in groups" :key="grp.group_openid">
+              <td class="mono" :title="grp.group_openid">{{ shortId(grp.group_openid) }}</td>
+              <td>
+                <div>{{ grp.group_name || "—" }}</div>
+                <div v-if="grp.member_count != null" class="cell-sub">
+                  官方人数: {{ grp.member_count }}
+                </div>
+              </td>
+              <td class="mono font-weight-medium">
+                <span v-if="grp.group_qq">{{ grp.group_qq }}</span>
+                <span v-else class="cell-sub">未配对</span>
+              </td>
+              <td>
+                <span
+                  v-if="grp.bot_is_admin === true"
+                  class="status-pill status-pill--ok"
+                >
+                  群管理员
+                </span>
+                <span
+                  v-else-if="grp.bot_is_admin === false"
+                  class="status-pill status-pill--muted"
+                >
+                  普通成员
+                </span>
+                <span v-else class="cell-sub">未知</span>
+              </td>
+              <td class="mono">
+                {{ grp.official_api_count }} / {{ grp.observed_count }}
+              </td>
+              <td class="mono">
+                <span v-if="grp.web_member_count">
+                  {{ grp.web_member_count }} 人
+                </span>
+                <span v-else class="cell-sub">未抓取</span>
+              </td>
+              <td class="text-right">
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    :disabled="busy"
+                    @click="refreshOfficialGroup(grp)"
+                  >
+                    <v-icon icon="$sync" size="14" />
+                    <span>拉取官机</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    :disabled="busy || !grp.group_qq"
+                    @click="openMemberMatchPreview(grp)"
+                  >
+                    <v-icon icon="$autofix" size="14" />
+                    <span>成员对表</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    @click="openGroupDialog(grp)"
+                  >
+                    <v-icon icon="$edit" size="14" />
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn action-btn--sm"
+                    @click="deleteGroup(grp)"
+                  >
+                    <v-icon icon="$delete" size="14" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- QR Login Dialog -->
+    <v-dialog v-model="qrDialog.open" max-width="420" @update:model-value="onQrDialogToggle">
+      <v-card>
+        <v-card-title class="text-h3 pa-4 pb-0 pl-6">手机 QQ 扫码登录</v-card-title>
+        <v-card-text class="pt-4 text-center">
+          <div v-if="qrDialog.loading" class="loading-wrap">
+            <v-progress-circular indeterminate color="primary" />
+          </div>
+          <template v-else>
+            <img
+              v-if="qrDialog.qrDataUrl"
+              :src="qrDialog.qrDataUrl"
+              alt="QQ 登录二维码"
+              class="qr-image"
+            />
+            <div class="mt-3 font-weight-medium">{{ qrDialog.message }}</div>
+            <div class="cell-sub mt-1">
+              请使用该群的群主或管理员账号扫码确认
+            </div>
+          </template>
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-btn variant="text" @click="startQrLogin">刷新二维码</v-btn>
+          <v-spacer />
+          <v-btn variant="tonal" @click="closeQrDialog">关闭</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- Add / Edit Group Dialog -->
+    <v-dialog v-model="groupDialog.open" max-width="500">
+      <v-card>
+        <v-card-title class="text-h3 pa-4 pb-0 pl-6">
+          {{ groupDialog.isNew ? "登记官机群" : "编辑群配对" }}
+        </v-card-title>
+        <v-card-text class="pt-4">
+          <v-text-field
+            v-model="groupDialog.form.group_openid"
+            label="群 OpenID"
+            :disabled="!groupDialog.isNew"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          />
+          <v-text-field
+            v-model="groupDialog.form.group_qq"
+            label="对应真实 QQ 群号（纯数字，可留空）"
+            variant="outlined"
+            density="comfortable"
+            class="mb-3"
+          />
+          <v-text-field
+            v-model="groupDialog.form.group_name"
+            label="群名称备注（可选）"
+            variant="outlined"
+            density="comfortable"
+          />
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer />
+          <v-btn variant="text" @click="groupDialog.open = false">取消</v-btn>
+          <v-btn variant="tonal" color="primary" :loading="busy" @click="saveGroup">
+            保存
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- Auto Group Match Dialog -->
+    <v-dialog v-model="autoMatchDialog.open" max-width="780">
+      <v-card>
+        <v-card-title class="text-h3 pa-4 pb-0 pl-6">自动匹配群号预览</v-card-title>
+        <v-card-text class="pt-4">
+          <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+            <div class="cell-sub">
+              利用群名称、群人数、Bot 管理员状态及 Bot QQ 在网页成员列表中的存在情况进行评分匹配
+            </div>
+            <button
+              type="button"
+              class="action-btn action-btn--sm"
+              :disabled="autoMatchDialog.loading"
+              @click="runAutoMatchGroups(true)"
+            >
+              <v-icon icon="$refresh" size="14" />
+              <span>刷新官机群状态后重算</span>
+            </button>
+          </div>
+
+          <v-alert
+            v-if="autoMatchDialog.detectedBotQqs.length && !bot?.bot_qq"
+            type="info"
+            variant="tonal"
+            density="compact"
+            rounded="lg"
+            class="mb-3"
+          >
+            <div>根据 Bot 昵称在网页名单中发现疑似 Bot QQ 号，点击可设为当前官机的 Bot QQ：</div>
+            <div class="d-flex flex-wrap ga-2 mt-2">
+              <button
+                v-for="cand in autoMatchDialog.detectedBotQqs"
+                :key="cand.uin"
+                type="button"
+                class="action-btn action-btn--sm"
+                @click="applyDetectedBotQq(cand.uin)"
+              >
+                {{ cand.uin }} ({{ cand.nick }} · 见于 {{ cand.groups.length }} 个群)
+              </button>
+            </div>
+          </v-alert>
+
+          <div v-if="autoMatchDialog.loading" class="loading-wrap">
+            <v-progress-circular indeterminate color="primary" />
+          </div>
+          <div v-else-if="!autoMatchDialog.suggestions.length" class="empty-cell">
+            暂未找到可自动匹配的候选群。请先拉取管理员群列表并抓取网页成员快照，或先刷新官机群信息。
+          </div>
+          <div v-else class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width: 36px">选</th>
+                  <th>官机群</th>
+                  <th>推荐 QQ 群号</th>
+                  <th>置信度 / 依据</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in autoMatchDialog.suggestions" :key="item.group_openid">
+                  <td>
+                    <input
+                      v-model="item.selected"
+                      type="checkbox"
+                    />
+                  </td>
+                  <td>
+                    <div>{{ item.official_group_name || "—" }}</div>
+                    <div class="mono cell-sub">{{ shortId(item.group_openid) }}</div>
+                  </td>
+                  <td>
+                    <div class="mono font-weight-medium">{{ item.suggested_group_qq }}</div>
+                    <div class="cell-sub">{{ item.web_group_name || "—" }}</div>
+                  </td>
+                  <td>
+                    <span
+                      class="status-pill mr-2"
+                      :class="
+                        item.confidence === 'high'
+                          ? 'status-pill--ok'
+                          : item.confidence === 'conflict'
+                            ? 'status-pill--err'
+                            : 'status-pill--warn'
+                      "
+                    >
+                      {{ item.confidence }} ({{ item.score }})
+                    </span>
+                    <span class="cell-sub">{{ item.reasons.join(" · ") }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer />
+          <v-btn variant="text" @click="autoMatchDialog.open = false">取消</v-btn>
+          <v-btn
+            variant="tonal"
+            color="primary"
+            :disabled="!selectedGroupPairingsCount"
+            :loading="busy"
+            @click="applyGroupAutoMatch"
+          >
+            应用所选配对 ({{ selectedGroupPairingsCount }})
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- Member Cross-Match Preview Dialog -->
+    <v-dialog v-model="memberMatchDialog.open" max-width="880">
+      <v-card>
+        <v-card-title class="text-h3 pa-4 pb-0 pl-6">
+          成员对表预览（群 {{ memberMatchDialog.groupQq }}）
+        </v-card-title>
+        <v-card-text class="pt-4">
+          <div v-if="memberMatchDialog.loading" class="loading-wrap">
+            <v-progress-circular indeterminate color="primary" />
+          </div>
+          <template v-else>
+            <div class="d-flex flex-wrap ga-2 mb-3">
+              <span class="status-pill status-pill--muted">
+                官机侧 {{ memberMatchDialog.summary.observed_total }} 人
+              </span>
+              <span class="status-pill status-pill--muted">
+                网页快照 {{ memberMatchDialog.summary.web_total }} 人
+              </span>
+              <span class="status-pill status-pill--ok">
+                可导入 {{ memberMatchDialog.summary.matched }} 人
+              </span>
+              <span class="status-pill status-pill--warn">
+                冲突 {{ memberMatchDialog.summary.conflicts }} 人
+              </span>
+              <span class="status-pill status-pill--muted">
+                已有确认 {{ memberMatchDialog.summary.already_confirmed }} 人
+              </span>
+            </div>
+
+            <div v-if="memberMatchDialog.matches.length" class="table-wrap mb-4">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width: 36px">选</th>
+                    <th>OpenID</th>
+                    <th>匹配 QQ</th>
+                    <th>昵称 / 群名片</th>
+                    <th>规则 / 置信度</th>
+                    <th>落库状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="m in memberMatchDialog.matches" :key="m.openid">
+                    <td><input v-model="m.selected" type="checkbox" /></td>
+                    <td class="mono" :title="m.openid">{{ shortId(m.openid) }}</td>
+                    <td class="mono font-weight-medium">{{ m.qq }}</td>
+                    <td>
+                      <div>{{ m.nickname || "—" }}</div>
+                      <div v-if="m.group_card" class="cell-sub">{{ m.group_card }}</div>
+                    </td>
+                    <td>
+                      <div>{{ m.rule }}</div>
+                      <div class="cell-sub mono">{{ Math.round(m.confidence * 100) }}%</div>
+                    </td>
+                    <td>
+                      <select v-model="m.target_status" class="mini-select">
+                        <option value="candidate">待确认候选</option>
+                        <option value="confirmed">直接确认</option>
+                      </select>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-else class="empty-cell">
+              没有新增的可匹配成员（请确认已拉取官机成员或网页快照，且未全部确认）。
+            </div>
+
+            <div v-if="memberMatchDialog.conflicts.length" class="mt-3">
+              <div class="font-weight-medium mb-2">需人工核对的冲突项</div>
+              <div
+                v-for="c in memberMatchDialog.conflicts"
+                :key="c.openid"
+                class="conflict-item"
+              >
+                <span class="mono">{{ shortId(c.openid) }}</span>
+                <span>({{ c.username || c.member_nickname || "无昵称" }})：</span>
+                <span>{{ c.reason }}</span>
+              </div>
+            </div>
+          </template>
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer />
+          <v-btn variant="text" @click="memberMatchDialog.open = false">取消</v-btn>
+          <v-btn
+            variant="tonal"
+            color="primary"
+            :disabled="!selectedMemberMatchesCount"
+            :loading="busy"
+            @click="applyMemberMatches"
+          >
+            写入选中映射 ({{ selectedMemberMatchesCount }})
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+  </div>
+</template>
+
+<script setup>
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
+import { apiGet, apiPost } from "../api";
+
+const props = defineProps({
+  appid: { type: String, required: true },
+  bot: { type: Object, default: null },
+  webSession: { type: Object, default: null },
+  refreshKey: { type: Number, default: 0 },
+});
+const emit = defineEmits(["toast", "state-changed"]);
+
+const loading = ref(false);
+const busy = ref(false);
+const loadingWebGroups = ref(false);
+const syncingWeb = ref(false);
+const groups = ref([]);
+const webSnapshots = ref([]);
+const webGroups = ref([]);
+const selectedWebGroupQqs = ref([]);
+const localWebSession = reactive({
+  logged_in: false,
+  account_uin: "",
+  account_nick: "",
+});
+
+const webGroupSelectItems = computed(() =>
+  webGroups.value.map((g) => ({
+    title: `${g.group_name || "未命名群"} (${g.group_qq}) [${g.relation}]`,
+    value: g.group_qq,
+  })),
+);
+
+const qrDialog = reactive({
+  open: false,
+  loading: false,
+  sessionId: "",
+  qrDataUrl: "",
+  message: "",
+});
+let qrPollTimer = null;
+
+const groupDialog = reactive({
+  open: false,
+  isNew: true,
+  form: { group_openid: "", group_qq: "", group_name: "" },
+});
+
+const autoMatchDialog = reactive({
+  open: false,
+  loading: false,
+  suggestions: [],
+  detectedBotQqs: [],
+});
+
+const memberMatchDialog = reactive({
+  open: false,
+  loading: false,
+  groupOpenid: "",
+  groupQq: "",
+  matches: [],
+  conflicts: [],
+  summary: {
+    observed_total: 0,
+    web_total: 0,
+    matched: 0,
+    conflicts: 0,
+    already_confirmed: 0,
+  },
+});
+
+const selectedGroupPairingsCount = computed(
+  () => autoMatchDialog.suggestions.filter((s) => s.selected).length,
+);
+
+const selectedMemberMatchesCount = computed(
+  () => memberMatchDialog.matches.filter((m) => m.selected).length,
+);
+
+function shortId(value) {
+  const s = String(value || "");
+  return s.length > 16 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s;
+}
+
+function stopQrPoll() {
+  if (qrPollTimer) {
+    clearInterval(qrPollTimer);
+    qrPollTimer = null;
+  }
+}
+
+function closeQrDialog() {
+  stopQrPoll();
+  qrDialog.open = false;
+}
+
+function onQrDialogToggle(open) {
+  if (!open) {
+    stopQrPoll();
+  }
+}
+
+async function load() {
+  loading.value = true;
+  try {
+    const res = await apiGet("page/groups", { appid: props.appid });
+    groups.value = res.groups || [];
+    webSnapshots.value = res.web_snapshots || [];
+    if (Array.isArray(res.web_groups) && res.web_groups.length) {
+      webGroups.value = res.web_groups;
+    }
+    if (res.web_session) {
+      Object.assign(localWebSession, res.web_session);
+    }
+  } catch (error) {
+    emit("toast", error?.message || "加载群列表失败", "error");
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function startQrLogin() {
+  stopQrPoll();
+  qrDialog.open = true;
+  qrDialog.loading = true;
+  qrDialog.qrDataUrl = "";
+  qrDialog.message = "正在向腾讯申请二维码…";
+  try {
+    const res = await apiPost("page/web/qr/create", {});
+    qrDialog.sessionId = res.session_id;
+    qrDialog.qrDataUrl = res.qr_data_url;
+    qrDialog.message = res.message || "请使用手机 QQ 扫描二维码";
+    qrDialog.loading = false;
+    qrPollTimer = setInterval(pollQrOnce, 2000);
+  } catch (error) {
+    qrDialog.loading = false;
+    qrDialog.message = error?.message || "生成二维码失败";
+  }
+}
+
+async function pollQrOnce() {
+  if (!qrDialog.sessionId || !qrDialog.open) {
+    stopQrPoll();
+    return;
+  }
+  try {
+    const res = await apiGet("page/web/qr/poll", {
+      session_id: qrDialog.sessionId,
+    });
+    qrDialog.message = res.message || "";
+    if (res.status === "success") {
+      stopQrPoll();
+      qrDialog.open = false;
+      if (res.session) {
+        Object.assign(localWebSession, res.session);
+      }
+      emit("toast", "网页扫码登录成功", "success");
+      emit("state-changed");
+      await fetchWebGroups();
+    } else if (res.status === "expired" || res.status === "error") {
+      stopQrPoll();
+    }
+  } catch (error) {
+    qrDialog.message = error?.message || "轮询状态失败";
+    stopQrPoll();
+  }
+}
+
+async function logoutWeb() {
+  try {
+    const res = await apiPost("page/web/logout", {});
+    Object.assign(localWebSession, res.web_session || { logged_in: false });
+    webGroups.value = [];
+    selectedWebGroupQqs.value = [];
+    emit("toast", "已清除网页登录态", "success");
+    emit("state-changed");
+  } catch (error) {
+    emit("toast", error?.message || "退出失败", "error");
+  }
+}
+
+async function fetchWebGroups() {
+  loadingWebGroups.value = true;
+  try {
+    const res = await apiGet("page/web/groups", { refresh: "1" });
+    webGroups.value = res.groups || [];
+    if (res.web_session) {
+      Object.assign(localWebSession, res.web_session);
+    }
+    emit("toast", `已拉取 ${webGroups.value.length} 个网页群`, "success");
+  } catch (error) {
+    emit("toast", error?.message || "拉取网页群列表失败", "error");
+  } finally {
+    loadingWebGroups.value = false;
+  }
+}
+
+async function syncSelectedWebMembers() {
+  syncingWeb.value = true;
+  try {
+    const res = await apiPost("page/web/sync-members", {
+      group_qqs: selectedWebGroupQqs.value,
+    });
+    const okCount = (res.results || []).filter((r) => r.ok).length;
+    const totalSaved = (res.results || []).reduce((acc, r) => acc + (r.saved || 0), 0);
+    emit("toast", `同步完成：${okCount} 个群，共缓存 ${totalSaved} 名成员`, "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "同步网页成员失败", "error");
+  } finally {
+    syncingWeb.value = false;
+  }
+}
+
+function openGroupDialog(grp) {
+  if (grp) {
+    groupDialog.isNew = false;
+    groupDialog.form = {
+      group_openid: grp.group_openid,
+      group_qq: grp.group_qq || "",
+      group_name: grp.group_name || "",
+    };
+  } else {
+    groupDialog.isNew = true;
+    groupDialog.form = { group_openid: "", group_qq: "", group_name: "" };
+  }
+  groupDialog.open = true;
+}
+
+async function saveGroup() {
+  busy.value = true;
+  try {
+    await apiPost("page/groups/upsert", {
+      appid: props.appid,
+      ...groupDialog.form,
+    });
+    groupDialog.open = false;
+    emit("toast", "群配对已保存", "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "保存失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function deleteGroup(grp) {
+  busy.value = true;
+  try {
+    await apiPost("page/groups/delete", {
+      appid: props.appid,
+      group_openid: grp.group_openid,
+    });
+    emit("toast", "已删除群记录", "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "删除失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function refreshOfficialGroup(grp) {
+  busy.value = true;
+  try {
+    const res = await apiPost("page/groups/refresh-official", {
+      appid: props.appid,
+      group_openid: grp.group_openid,
+      fetch_members: true,
+    });
+    const mRes = res.members_result;
+    if (mRes && mRes.ok) {
+      emit("toast", `已同步官机群信息及 ${res.saved_members} 名成员`, "success");
+    } else if (mRes) {
+      const codeTip = mRes.qq_code ? ` (qq_code=${mRes.qq_code})` : "";
+      emit(
+        "toast",
+        `已更新群信息；成员列表接口返回 ${mRes.code}${codeTip}: ${mRes.message}`,
+        "warning",
+      );
+    }
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "拉取官机数据失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function openAutoMatchGroups() {
+  autoMatchDialog.open = true;
+  await runAutoMatchGroups(false);
+}
+
+async function runAutoMatchGroups(refreshOfficial) {
+  autoMatchDialog.loading = true;
+  try {
+    const res = await apiPost("page/groups/auto-match", {
+      appid: props.appid,
+      refresh_official: refreshOfficial,
+    });
+    autoMatchDialog.detectedBotQqs = res.detected_bot_qqs || [];
+    autoMatchDialog.suggestions = (res.suggestions || []).map((item) => ({
+      ...item,
+      selected: item.confidence === "high" && !item.already_paired,
+    }));
+  } catch (error) {
+    emit("toast", error?.message || "自动匹配失败", "error");
+  } finally {
+    autoMatchDialog.loading = false;
+  }
+}
+
+async function applyDetectedBotQq(uin) {
+  try {
+    await apiPost("page/bot/update", { appid: props.appid, bot_qq: uin });
+    emit("toast", `已将 Bot QQ 设为 ${uin}，正在重算匹配…`, "success");
+    emit("state-changed");
+    await runAutoMatchGroups(false);
+  } catch (error) {
+    emit("toast", error?.message || "更新 Bot QQ 失败", "error");
+  }
+}
+
+async function applyGroupAutoMatch() {
+  const pairings = autoMatchDialog.suggestions
+    .filter((item) => item.selected)
+    .map((item) => ({
+      group_openid: item.group_openid,
+      group_qq: item.suggested_group_qq,
+      group_name: item.official_group_name || item.web_group_name || "",
+    }));
+  busy.value = true;
+  try {
+    const res = await apiPost("page/groups/apply-match", {
+      appid: props.appid,
+      pairings,
+    });
+    autoMatchDialog.open = false;
+    emit("toast", `已应用 ${res.applied} 条群配对`, "success");
+    await load();
+  } catch (error) {
+    emit("toast", error?.message || "应用配对失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function openMemberMatchPreview(grp) {
+  memberMatchDialog.open = true;
+  memberMatchDialog.loading = true;
+  memberMatchDialog.groupOpenid = grp.group_openid;
+  memberMatchDialog.groupQq = grp.group_qq;
+  try {
+    const res = await apiPost("page/groups/member-match-preview", {
+      appid: props.appid,
+      group_openid: grp.group_openid,
+      group_qq: grp.group_qq,
+    });
+    memberMatchDialog.matches = (res.matches || []).map((item) => ({
+      ...item,
+      selected: true,
+      target_status: item.suggested_status || "candidate",
+    }));
+    memberMatchDialog.conflicts = res.conflicts || [];
+    Object.assign(memberMatchDialog.summary, res.summary || {});
+  } catch (error) {
+    emit("toast", error?.message || "生成对表预览失败", "error");
+  } finally {
+    memberMatchDialog.loading = false;
+  }
+}
+
+async function applyMemberMatches() {
+  const chosen = memberMatchDialog.matches
+    .filter((item) => item.selected)
+    .map((item) => ({
+      openid: item.openid,
+      qq: item.qq,
+      status: item.target_status,
+      source: item.source,
+      confidence: item.confidence,
+      nickname: item.nickname,
+      group_card: item.group_card,
+    }));
+  busy.value = true;
+  try {
+    const res = await apiPost("page/groups/member-match-apply", {
+      appid: props.appid,
+      items: chosen,
+    });
+    memberMatchDialog.open = false;
+    emit(
+      "toast",
+      `写入完成：新增/更新 ${res.written} 条，跳过 ${res.skipped} 条`,
+      "success",
+    );
+  } catch (error) {
+    emit("toast", error?.message || "写入失败", "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+onBeforeUnmount(stopQrPoll);
+watch(() => [props.appid, props.refreshKey], load, { immediate: true });
+</script>
+
+<style scoped>
+.web-groups-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.web-groups-bar__select {
+  flex: 1;
+  min-width: 280px;
+}
+
+.snapshot-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qr-image {
+  width: 200px;
+  height: 200px;
+  border-radius: 12px;
+  border: 1px solid var(--qop-border);
+  background: #ffffff;
+  padding: 6px;
+}
+
+.cell-sub {
+  font-size: 12px;
+  color: var(--qop-muted);
+}
+
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mini-select {
+  border: 1px solid var(--qop-border);
+  border-radius: 8px;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--qop-text);
+  font-size: 12px;
+}
+
+.mini-select option {
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.conflict-item {
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--qop-warning-soft);
+  margin-bottom: 6px;
+}
+</style>
