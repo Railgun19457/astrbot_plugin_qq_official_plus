@@ -13,7 +13,7 @@ verification evidence for both:
    - Official Bot join timestamp consistency (``bot_joined_at`` vs ``join_time``)
    - Exact group name match
    - Rich group profile match (``group_finger_memo`` / ``group_class_text`` / ``group_tags``
-     against cached ``web_group_profiles`` / ``qinfo.clt.qq.com``)
+     against cached ``web_group_profiles``)
    - Member count consistency
    - Member overlap (confirmed mappings + observed nicknames)
 """
@@ -562,7 +562,7 @@ def match_groups_automatically(
     3. ``bot_admin_role``: Official ``bot_state`` admin flag matches web ``role == 1``.
     4. ``group_name``: Exact normalized group name match.
     5. ``group_intro_tags``: Official ``group_finger_memo`` / ``group_class_text`` /
-       ``group_tags`` match cached ``web_group_profiles`` (e.g. from ``qinfo.clt.qq.com``).
+       ``group_tags`` match cached ``web_group_profiles``.
     6. ``member_count``: Official ``group_member_num`` matches web member count.
     7. ``member_overlap``: Overlap of already-confirmed QQ mappings and observed nicknames.
 
@@ -572,7 +572,7 @@ def match_groups_automatically(
         bot_qq: Optional known numeric QQ number of the Official Bot.
         bot_name: Optional Official Bot nickname from ``GET /users/@me``.
         web_members_by_group: Cached ``group_qq -> members`` snapshots.
-        web_profiles_by_group: Cached ``group_qq -> rich profile`` dicts (qinfo/web).
+        web_profiles_by_group: Cached web metadata keyed by ``group_qq``.
         observed_by_group: Cached ``group_openid -> observed_members`` lists.
         confirmed_qq_by_openid: Confirmed ``openid -> qq`` mappings for this AppID.
         bot_probe_by_group: Optional lightweight ``group_qq -> probe`` results from
@@ -813,7 +813,7 @@ def match_groups_automatically(
                     }
                 )
 
-            # 5. Rich group profile match (intro / class / tags from qinfo.clt.qq.com).
+            # 5. Compare available introductions, categories and tags.
             w_intro = _norm(w_profile.get("intro"))
             if og_memo and w_intro and og_memo == w_intro:
                 score += 40

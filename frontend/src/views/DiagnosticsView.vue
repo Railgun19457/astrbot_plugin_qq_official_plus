@@ -4,7 +4,7 @@
       <div>
         <h2 class="section-title">接口诊断</h2>
         <div class="section-subtitle">
-          切换探测 QQ 官方机器人开放平台 API v2 与 QQ 网页端（qun.qq.com / qinfo.clt.qq.com）的实际权限与响应
+          切换探测 QQ 官方机器人开放平台 API v2 与 QQ 网页端的实际权限和响应
         </div>
       </div>
 
@@ -78,7 +78,9 @@
             {{
               webSession.logged_in
                 ? `网页已登录 (${webSession.account_uin || "QQ"})`
-                : "网页未登录（请先在「群配对与同步」扫码）"
+                : webSession.auth_expired
+                  ? "网页登录已失效，请到「群配对与同步」重新扫码"
+                  : "网页未登录，请先到「群配对与同步」扫码"
             }}
           </span>
         </div>
@@ -123,7 +125,7 @@
                     v-else-if="
                       resultsById[probe.id].code === 'no_permission' ||
                       resultsById[probe.id].code === 'group_permission_disabled' ||
-                      resultsById[probe.id].code === 'qinfo_auth_rejected'
+                      resultsById[probe.id].code === 'web_auth_rejected'
                     "
                     class="status-pill status-pill--warn"
                   >
@@ -247,8 +249,8 @@ const probeSections = computed(() => [
   {
     id: "web",
     tabLabel: "QQ 网页端接口",
-    title: "QQ 群网页端接口（qun.qq.com / qinfo.clt.qq.com）",
-    subtitle: "复用「群配对与同步」中的扫码登录态，探测网页好友列表与 qinfo 群资料是否可用",
+    title: "QQ 群网页端接口",
+    subtitle: "检查 QQ 网页端的群简介和好友列表",
     runLabel: "探测网页接口",
     requiresBot: false,
     items: catalog.value.filter((p) => p.group === "web"),
@@ -290,6 +292,9 @@ async function runProbes(probeIds) {
     });
     for (const item of res.results || []) {
       resultsById[item.id] = item;
+    }
+    if (res.web_session) {
+      Object.assign(webSession, res.web_session);
     }
     emit("toast", `已完成 ${(res.results || []).length} 项接口探测`, "success");
   } catch (error) {

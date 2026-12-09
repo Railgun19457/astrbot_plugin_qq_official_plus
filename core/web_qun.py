@@ -31,8 +31,10 @@ QUN_REFERER = "https://qun.qq.com/"
 QUN_GROUP_LIST_URL = "https://qun.qq.com/cgi-bin/qun_mgr/get_group_list"
 QUN_MEMBERS_URL = "https://qun.qq.com/cgi-bin/qun_mgr/search_group_members"
 QUN_FRIEND_LIST_URL = "https://qun.qq.com/cgi-bin/qun_mgr/get_friend_list"
-QINFO_GROUP_INFO_URL = "https://qinfo.clt.qq.com/cgi-bin/qun_info/get_group_info_all"
-QINFO_REFERER = "https://qinfo.clt.qq.com/"
+QUN_ADMIN_ORIGIN = "https://admin.qun.qq.com"
+QUN_GROUP_BRIEF_URL = f"{QUN_ADMIN_ORIGIN}/cgi-bin/qun_admin/get_group_brief"
+QUN_GROUP_SHARE_PAGE = f"{QUN_ADMIN_ORIGIN}/create/share/index.html"
+AUTH_CHECK_INTERVAL = 60.0
 XLOGIN_REFERER = (
     "https://xui.ptlogin2.qq.com/cgi-bin/xlogin"
     "?appid=715030901&daid=73&style=20&hide_title_bar=1&low_login=0"
@@ -108,14 +110,11 @@ def _unescape_text(value: Any) -> str:
 class PendingQRSession:
     """In-flight QR login HTTP session waiting for mobile QQ confirmation."""
 
-    session_id: str
     http: aiohttp.ClientSession
     qrsig: str
     login_sig: str
     created_at: float
     expires_at: float
-    status: str = "waiting"
-    message: str = "等待手机 QQ 扫码"
 
 
 class WebQunManager:
@@ -129,7 +128,8 @@ class WebQunManager:
         self._lock = asyncio.Lock()
         self._pending: dict[str, PendingQRSession] = {}
         self._auth_http: aiohttp.ClientSession | None = None
-        self._logged_in: bool = False
+        self._auth_expired = False
+        self._last_auth_check = float("-inf")
         self._account_uin: str = ""
         self._account_nick: str = ""
         self._skey: str = ""
@@ -139,7 +139,11 @@ class WebQunManager:
         self._cached_groups: list[dict[str, Any]] = []
 
     def _save_session_file(self) -> None:
-        if self.session_file is None or not self._logged_in:
+        if (
+            self.session_file is None
+            or self._auth_http is None
+            or self._auth_http.closed
+        ):
             return
         if not self._skey and not self._p_skey:
             return
@@ -208,7 +212,8 @@ class WebQunManager:
         async with self._lock:
             old_http = self._auth_http
             self._auth_http = api_http
-            self._logged_in = True
+            self._auth_expired = False
+            self._last_auth_check = float("-inf")
             self._account_uin = account_uin
             self._account_nick = str(data.get("account_nick") or "").strip()
             self._skey = skey
@@ -233,14 +238,24 @@ class WebQunManager:
             Dictionary describing login state without exposing raw cookies.
         """
         return {
-            "logged_in": self._logged_in
-            and self._auth_http is not None
-            and not self._auth_http.closed,
+            "logged_in": self._auth_http is not None and not self._auth_http.closed,
+            "auth_expired": self._auth_expired,
             "account_uin": self._account_uin,
             "account_nick": self._account_nick,
             "login_at": self._login_at,
             "cached_group_count": len(self._cached_groups),
         }
+
+    async def verify_session(self) -> None:
+        """Check qun.qq.com on demand, sharing the cooldown with regular requests."""
+        if not self.get_session_status()["logged_in"]:
+            return
+        now = time.monotonic()
+        if now - self._last_auth_check < AUTH_CHECK_INTERVAL:
+            return
+        self._last_auth_check = now
+        with suppress(WebQunError):
+            await self._post_qun_form(QUN_GROUP_LIST_URL, {})
 
     async def close(self) -> None:
         """Close all pending and active aiohttp sessions without deleting persisted cookies."""
@@ -252,15 +267,22 @@ class WebQunManager:
             if self._auth_http is not None and not self._auth_http.closed:
                 await self._auth_http.close()
             self._auth_http = None
-            self._logged_in = False
 
     async def logout(self) -> None:
         """Clear the active qun.qq.com web session and remove persisted cookies."""
+        await self._clear_auth_session()
+
+    async def _clear_auth_session(
+        self, *, expired_http: aiohttp.ClientSession | None = None
+    ) -> None:
         async with self._lock:
-            if self._auth_http is not None and not self._auth_http.closed:
-                await self._auth_http.close()
+            # An in-flight request from before a fresh QR login can still fail.
+            if expired_http is not None and expired_http is not self._auth_http:
+                return
+            old_http = self._auth_http
             self._auth_http = None
-            self._logged_in = False
+            self._auth_expired = expired_http is not None
+            self._last_auth_check = float("-inf")
             self._account_uin = ""
             self._account_nick = ""
             self._skey = ""
@@ -269,6 +291,8 @@ class WebQunManager:
             self._login_at = 0
             self._cached_groups = []
             self._clear_session_file()
+        if old_http is not None and not old_http.closed:
+            await old_http.close()
 
     async def _cleanup_expired_pending_unlocked(self) -> None:
         now = time.monotonic()
@@ -351,7 +375,6 @@ class WebQunManager:
             now = time.monotonic()
             ttl = self.settings.qr_poll_timeout_sec
             pending = PendingQRSession(
-                session_id=session_id,
                 http=http,
                 qrsig=qrsig,
                 login_sig=login_sig,
@@ -432,13 +455,9 @@ class WebQunManager:
         nick = args[5] if len(args) > 5 else ""
 
         if code == "66":
-            pending.status = "waiting"
-            pending.message = msg or "等待手机 QQ 扫码"
-            return {"status": "waiting", "message": pending.message}
+            return {"status": "waiting", "message": msg or "等待手机 QQ 扫码"}
         if code == "67":
-            pending.status = "scanned"
-            pending.message = msg or "已扫码，请在手机端确认登录"
-            return {"status": "scanned", "message": pending.message}
+            return {"status": "scanned", "message": msg or "已扫码，请在手机端确认登录"}
         if code in {"65", "68"}:
             async with self._lock:
                 removed = self._pending.pop(session_id, None)
@@ -512,7 +531,8 @@ class WebQunManager:
             self._pending.pop(session_id, None)
             old_http = self._auth_http
             self._auth_http = api_http
-            self._logged_in = True
+            self._auth_expired = False
+            self._last_auth_check = float("-inf")
             self._account_uin = account_uin
             self._account_nick = nick.strip()
             self._skey = skey
@@ -551,7 +571,8 @@ class WebQunManager:
         return "; ".join(parts)
 
     async def _post_qun_form(self, url: str, form: dict[str, str]) -> dict[str, Any]:
-        if not self._logged_in or self._auth_http is None or self._auth_http.closed:
+        http = self._auth_http
+        if http is None or http.closed:
             raise WebQunAuthExpiredError("尚未扫码登录 QQ 群管理网页，或登录态已失效。")
 
         candidate_bkns = [self._bkn]
@@ -571,7 +592,7 @@ class WebQunManager:
             }
             payload_form = {**form, "bkn": str(bkn_val)}
             try:
-                async with self._auth_http.post(
+                async with http.post(
                     url,
                     params=query_params,
                     data=payload_form,
@@ -592,19 +613,22 @@ class WebQunManager:
 
             if not isinstance(data, dict):
                 raise WebQunError("qun.qq.com 返回了非 JSON 对象响应。")
+            if http is not self._auth_http:
+                raise WebQunError("QQ 群管理会话已变更，请重试。")
             last_data = data
             ec = data.get("ec")
-            if ec in (0, None):
+            if ec in (0, "0", None):
+                self._last_auth_check = time.monotonic()
                 if bkn_val != self._bkn:
                     self._bkn = bkn_val
                     self._save_session_file()
                 return data
-            if ec == 4 and idx + 1 < len(candidate_bkns):
+            if ec in (4, "4") and idx + 1 < len(candidate_bkns):
                 continue
             break
 
         ec = last_data.get("ec")
-        if ec == 4:
+        if ec in (4, "4"):
             logger.warning(
                 "qun.qq.com returned ec=4 (em=%s, url=%s, uin=%s, skey_len=%d, pskey_len=%d)",
                 last_data.get("em") or last_data.get("msg") or "",
@@ -613,8 +637,7 @@ class WebQunManager:
                 len(self._skey),
                 len(self._p_skey),
             )
-            self._logged_in = False
-            self._clear_session_file()
+            await self._clear_auth_session(expired_http=http)
             raise WebQunAuthExpiredError(
                 "QQ 群管理登录态已过期或无效 (ec=4, no login)，请重新扫码。"
             )
@@ -862,20 +885,8 @@ class WebQunManager:
                 )
         return friends
 
-    async def fetch_group_info_qinfo(self, group_qq: str) -> dict[str, Any]:
-        """Attempt to fetch rich group metadata from ``qinfo.clt.qq.com``.
-
-        Reuses the active ``qun.qq.com`` session's ``.qq.com``-scoped ``skey``
-        (and falls back to ``p_skey``). Because ``qinfo.clt.qq.com`` is a
-        different subdomain, auth failure here NEVER invalidates ``self._logged_in``.
-
-        Args:
-            group_qq: Numeric QQ group number.
-
-        Returns:
-            Structured dict with ``ok``, ``code``, ``message``, ``http_status``,
-            ``raw_ec``, ``profile`` (normalized group metadata), and ``raw``.
-        """
+    async def fetch_group_info_brief(self, group_qq: str) -> dict[str, Any]:
+        """Read group name, owner and introduction from QQ's group share page API."""
         clean_gc = str(group_qq or "").strip()
         if not clean_gc.isdigit():
             return {
@@ -883,119 +894,94 @@ class WebQunManager:
                 "code": "invalid_param",
                 "message": "群号必须为纯数字。",
             }
-        if not self._logged_in or self._auth_http is None or self._auth_http.closed:
+
+        http = self._auth_http
+        if http is None or http.closed:
             return {
                 "ok": False,
                 "code": "not_logged_in",
-                "message": "尚未扫码登录 QQ 群管理网页。",
+                "message": "QQ 群管理网页未登录，请先扫码。",
+            }
+        if not self._skey or not self._p_skey:
+            return {
+                "ok": False,
+                "code": "web_auth_rejected",
+                "message": "当前扫码会话缺少 QQ 群简介接口所需的凭证。",
             }
 
-        # Try skey-derived bkn first because skey is shared across .qq.com subdomains.
-        attempts: list[tuple[str, int]] = []
-        if self._skey:
-            attempts.append(
-                (f"uin=o{self._account_uin}; skey={self._skey}", calc_bkn(self._skey))
-            )
-            if self._p_skey:
-                attempts.append(
-                    (self._build_auth_cookie_header(), calc_bkn(self._skey))
-                )
-        if self._p_skey:
-            attempts.append((self._build_auth_cookie_header(), calc_bkn(self._p_skey)))
+        referer = str(URL(QUN_GROUP_SHARE_PAGE).with_query(groupUin=clean_gc))
+        try:
+            async with http.post(
+                QUN_GROUP_BRIEF_URL,
+                data={"gc": clean_gc, "bkn": str(calc_bkn(self._skey))},
+                headers={
+                    "Cookie": self._build_auth_cookie_header(),
+                    "Origin": QUN_ADMIN_ORIGIN,
+                    "Referer": referer,
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                allow_redirects=False,
+            ) as resp:
+                status = resp.status
+                try:
+                    payload = await resp.json(content_type=None)
+                except ValueError:
+                    payload = None
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            return {
+                "ok": False,
+                "code": "network_error",
+                "message": f"请求 QQ 群简介接口失败 ({type(exc).__name__})。",
+            }
 
-        last_status: int | None = None
-        last_raw: Any = None
-        last_ec: Any = None
-        for cookie_header, bkn_val in attempts:
-            try:
-                async with self._auth_http.get(
-                    QINFO_GROUP_INFO_URL,
-                    params={"gc": clean_gc, "bkn": str(bkn_val)},
-                    headers={
-                        "User-Agent": API_USER_AGENT,
-                        "Cookie": cookie_header,
-                        "Referer": QINFO_REFERER,
-                    },
-                    allow_redirects=False,
-                ) as resp:
-                    last_status = resp.status
-                    if resp.status in (301, 302, 303, 307, 308):
-                        last_raw = {"redirect": resp.headers.get("Location", "")}
-                        continue
-                    try:
-                        payload = await resp.json(content_type=None)
-                    except ValueError:
-                        text = await resp.text(errors="replace")
-                        last_raw = {"raw_text": text[:400]}
-                        continue
-            except Exception as exc:
-                return {
-                    "ok": False,
-                    "code": "network_error",
-                    "message": f"请求 qinfo.clt.qq.com 失败: {exc}",
-                }
+        if http is not self._auth_http:
+            return {
+                "ok": False,
+                "code": "session_changed",
+                "message": "QQ 群管理会话已变更，请重试。",
+            }
 
-            last_raw = payload
-            if not isinstance(payload, dict):
-                continue
-            ec = payload.get("ec")
-            last_ec = ec
-            if ec in (0, None) and (
-                "gName" in payload
-                or "gIntro" in payload
-                or "gMemNum" in payload
-                or "gOwner" in payload
-            ):
-                raw_tags = payload.get("gTag") or payload.get("gTags") or []
-                tags: list[str] = []
-                if isinstance(raw_tags, list):
-                    for item in raw_tags:
-                        if isinstance(item, dict):
-                            val = _unescape_text(
-                                item.get("tag") or item.get("name") or item.get("text")
-                            )
-                            if val:
-                                tags.append(val)
-                        elif str(item).strip():
-                            tags.append(_unescape_text(item))
-                elif isinstance(raw_tags, str) and raw_tags.strip():
-                    tags = [_unescape_text(t) for t in raw_tags.split("|") if t.strip()]
+        ec = payload.get("ec") if isinstance(payload, dict) else None
+        response = {"http_status": status, "raw_ec": ec, "raw": payload}
+        if status == 401 or (
+            isinstance(payload, dict)
+            and str(payload.get("em") or "").strip().lower() == "no login"
+        ):
+            return {
+                **response,
+                "ok": False,
+                "code": "web_auth_rejected",
+                "message": "QQ 群简介接口拒绝了当前扫码凭证。",
+            }
+        if status != 200 or ec not in (0, "0"):
+            return {
+                **response,
+                "ok": False,
+                "code": "web_request_failed",
+                "message": f"QQ 群简介接口请求失败 (HTTP {status}, ec={ec})。",
+            }
+        if str(payload.get("gc") or "").strip() != clean_gc or not payload.get("gName"):
+            return {
+                **response,
+                "ok": False,
+                "code": "web_unexpected_response",
+                "message": "QQ 群简介接口未返回与所请求群号对应的资料。",
+            }
 
-                intro = _unescape_text(
-                    payload.get("gRIntro") or payload.get("gIntro") or ""
-                )
-                class_text = _unescape_text(
-                    payload.get("gClassText") or payload.get("gClass") or ""
-                )
-                profile = {
-                    "group_qq": clean_gc,
-                    "group_name": _unescape_text(payload.get("gName")),
-                    "owner_qq": str(payload.get("gOwner") or "").strip(),
-                    "member_count": int(payload.get("gMemNum") or 0) or None,
-                    "max_member_count": int(payload.get("gMaxMem") or 0) or None,
-                    "intro": intro,
-                    "class_text": class_text,
-                    "tags": tags,
-                    "create_time": int(payload.get("gCrtTime") or 0) or None,
-                }
-                return {
-                    "ok": True,
-                    "code": "ok",
-                    "message": "qinfo.clt.qq.com 复用登录态成功",
-                    "http_status": last_status,
-                    "raw_ec": ec,
-                    "profile": profile,
-                    "raw": payload,
-                }
-
+        intro = payload.get("gIntro")
         return {
-            "ok": False,
-            "code": "qinfo_auth_rejected",
-            "message": (
-                f"qinfo.clt.qq.com 未接受当前 qun.qq.com 登录态 (http={last_status}, ec={last_ec})，"
-                "需单独的 clt.qq.com 域票据；不影响 qun.qq.com 现有功能。"
-            ),
-            "http_status": last_status,
-            "raw_ec": last_ec,
-            "raw": last_raw,
+            **response,
+            "ok": True,
+            "code": "ok",
+            "message": "已从 QQ 网页获取群资料。",
+            "profile": {
+                "group_qq": clean_gc,
+                "group_name": _unescape_text(payload["gName"]),
+                "owner_qq": str(payload.get("gOwner") or "").strip(),
+                "intro": re.sub(
+                    r"<br\s*/?>", "\n", _unescape_text(intro), flags=re.IGNORECASE
+                )
+                if intro is not None
+                else None,
+            },
         }

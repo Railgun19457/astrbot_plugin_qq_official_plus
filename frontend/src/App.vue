@@ -115,7 +115,6 @@
             :key="`g-${selectedAppid}`"
             :appid="selectedAppid"
             :bot="currentBot"
-            :web-session="pluginState?.web_session"
             :refresh-key="refreshKey"
             @toast="notify"
             @state-changed="loadState"

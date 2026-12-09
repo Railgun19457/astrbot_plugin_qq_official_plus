@@ -13,7 +13,12 @@
         <div class="toolbar-controls">
           <span
             class="status-pill"
-            :class="localWebSession.logged_in ? 'status-pill--ok' : 'status-pill--muted'"
+            :class="{
+              'status-pill--ok': localWebSession.logged_in,
+              'status-pill--warn': localWebSession.auth_expired,
+              'status-pill--muted': !localWebSession.logged_in && !localWebSession.auth_expired,
+            }"
+            role="status"
           >
             <span
               class="status-dot"
@@ -25,6 +30,7 @@
                 ({{ localWebSession.account_uin }})
               </template>
             </span>
+            <span v-else-if="localWebSession.auth_expired">登录已失效，请重新扫码</span>
             <span v-else>未登录</span>
           </span>
 
@@ -70,7 +76,7 @@
         </div>
       </div>
 
-      <div v-if="webGroups.length" class="web-groups-bar mt-3">
+      <div v-if="localWebSession.logged_in && webGroups.length" class="web-groups-bar mt-3">
         <div class="web-groups-bar__select">
           <v-autocomplete
             v-model="selectedWebGroupQqs"
@@ -673,13 +679,12 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost } from "../api";
 
 const props = defineProps({
   appid: { type: String, required: true },
   bot: { type: Object, default: null },
-  webSession: { type: Object, default: null },
   refreshKey: { type: Number, default: 0 },
 });
 const emit = defineEmits(["toast", "state-changed"]);
@@ -697,9 +702,14 @@ const selectedWebGroupQqs = ref([]);
 const onlyManagedWebGroups = ref(false);
 const localWebSession = reactive({
   logged_in: false,
+  auth_expired: false,
   account_uin: "",
   account_nick: "",
 });
+let webSessionTimer;
+let webSessionRequest = 0;
+let checkingWebSession = false;
+let promptForLogin = true;
 
 const webGroupSelectItems = computed(() =>
   webGroups.value
@@ -718,11 +728,11 @@ const webGroupSelectItems = computed(() =>
 const qrDialog = reactive({
   open: false,
   loading: false,
-  sessionId: "",
   qrDataUrl: "",
   message: "",
 });
 let qrPollTimer = null;
+let qrAttempt = 0;
 
 const groupDialog = reactive({
   open: false,
@@ -793,20 +803,53 @@ function shortId(value) {
 
 function stopQrPoll() {
   if (qrPollTimer) {
-    clearInterval(qrPollTimer);
+    clearTimeout(qrPollTimer);
     qrPollTimer = null;
   }
 }
 
 function closeQrDialog() {
+  qrAttempt += 1;
   stopQrPoll();
   qrDialog.open = false;
 }
 
 function onQrDialogToggle(open) {
   if (!open) {
-    stopQrPoll();
+    closeQrDialog();
   }
+}
+
+function applyWebSession(session) {
+  if (typeof session?.logged_in !== "boolean") return;
+  Object.assign(localWebSession, session);
+  if (!session.logged_in) {
+    webGroups.value = [];
+    selectedWebGroupQqs.value = [];
+  }
+  if (promptForLogin) {
+    promptForLogin = false;
+    if (!session.logged_in) void startQrLogin();
+  }
+}
+
+async function refreshWebSession(verify = false) {
+  const request = ++webSessionRequest;
+  try {
+    const res = verify
+      ? await apiGet("page/web/session", { verify: "1" }).catch(() => apiGet("page/web/session"))
+      : await apiGet("page/web/session");
+    if (request === webSessionRequest) applyWebSession(res.web_session);
+  } catch {
+    // Retry the status read on the next poll or action.
+  }
+}
+
+async function pollWebSession() {
+  if (document.hidden || checkingWebSession) return;
+  checkingWebSession = true;
+  await refreshWebSession(true);
+  checkingWebSession = false;
 }
 
 async function load() {
@@ -816,12 +859,7 @@ async function load() {
     groups.value = res.groups || [];
     webSnapshots.value = res.web_snapshots || [];
     webFriendCount.value = res.web_friend_count || 0;
-    if (Array.isArray(res.web_groups) && res.web_groups.length) {
-      webGroups.value = res.web_groups;
-    }
-    if (res.web_session) {
-      Object.assign(localWebSession, res.web_session);
-    }
+    webGroups.value = res.web_groups || [];
   } catch (error) {
     emit("toast", error?.message || "加载群列表失败", "error");
   } finally {
@@ -830,60 +868,60 @@ async function load() {
 }
 
 async function startQrLogin() {
+  promptForLogin = false;
   stopQrPoll();
+  const attempt = ++qrAttempt;
   qrDialog.open = true;
   qrDialog.loading = true;
   qrDialog.qrDataUrl = "";
   qrDialog.message = "正在向腾讯申请二维码…";
   try {
     const res = await apiPost("page/web/qr/create", {});
-    qrDialog.sessionId = res.session_id;
+    if (attempt !== qrAttempt) return;
     qrDialog.qrDataUrl = res.qr_data_url;
     qrDialog.message = res.message || "请使用手机 QQ 扫描二维码";
     qrDialog.loading = false;
-    qrPollTimer = setInterval(pollQrOnce, 2000);
+    scheduleQrPoll(attempt, res.session_id);
   } catch (error) {
+    if (attempt !== qrAttempt) return;
     qrDialog.loading = false;
     qrDialog.message = error?.message || "生成二维码失败";
   }
 }
 
-async function pollQrOnce() {
-  if (!qrDialog.sessionId || !qrDialog.open) {
-    stopQrPoll();
-    return;
-  }
+function scheduleQrPoll(attempt, sessionId) {
+  qrPollTimer = setTimeout(() => pollQrOnce(attempt, sessionId), 2000);
+}
+
+async function pollQrOnce(attempt, sessionId) {
+  if (attempt !== qrAttempt) return;
   try {
     const res = await apiGet("page/web/qr/poll", {
-      session_id: qrDialog.sessionId,
+      session_id: sessionId,
     });
+    if (attempt !== qrAttempt) return;
     qrDialog.message = res.message || "";
     if (res.status === "success") {
-      stopQrPoll();
-      qrDialog.open = false;
-      if (res.session) {
-        Object.assign(localWebSession, res.session);
-      }
+      closeQrDialog();
+      webSessionRequest += 1;
+      applyWebSession(res.session);
       emit("toast", "网页扫码登录成功", "success");
-      emit("state-changed");
       await fetchWebGroups();
-    } else if (res.status === "expired" || res.status === "error") {
-      stopQrPoll();
+    } else if (res.status === "waiting" || res.status === "scanned") {
+      scheduleQrPoll(attempt, sessionId);
     }
   } catch (error) {
+    if (attempt !== qrAttempt) return;
     qrDialog.message = error?.message || "轮询状态失败";
-    stopQrPoll();
   }
 }
 
 async function logoutWeb() {
   try {
     const res = await apiPost("page/web/logout", {});
-    Object.assign(localWebSession, res.web_session || { logged_in: false });
-    webGroups.value = [];
-    selectedWebGroupQqs.value = [];
+    webSessionRequest += 1;
+    applyWebSession(res.web_session);
     emit("toast", "已清除网页登录态", "success");
-    emit("state-changed");
   } catch (error) {
     emit("toast", error?.message || "退出失败", "error");
   }
@@ -893,10 +931,7 @@ async function fetchWebGroups() {
   loadingWebGroups.value = true;
   try {
     const res = await apiGet("page/web/groups", { refresh: "1" });
-    webGroups.value = res.groups || [];
-    if (res.web_session) {
-      Object.assign(localWebSession, res.web_session);
-    }
+    webGroups.value = res.web_session?.logged_in ? res.groups || [] : [];
     const pairedTip = res.auto_paired ? `，自动配对 ${res.auto_paired} 个群` : "";
     const matchedTip = res.auto_matched ? `，自动匹配 ${res.auto_matched} 位成员` : "";
     emit(
@@ -910,6 +945,7 @@ async function fetchWebGroups() {
   } catch (error) {
     emit("toast", error?.message || "拉取网页群列表失败", "error");
   } finally {
+    await refreshWebSession();
     loadingWebGroups.value = false;
   }
 }
@@ -923,6 +959,7 @@ async function syncWebFriends() {
   } catch (error) {
     emit("toast", error?.message || "同步网页好友失败", "error");
   } finally {
+    await refreshWebSession();
     syncingFriends.value = false;
   }
 }
@@ -937,20 +974,21 @@ async function syncWebGroupList(groupQqs) {
     });
     const okList = (res.results || []).filter((r) => r.ok);
     const totalSaved = okList.reduce((acc, r) => acc + (r.saved || 0), 0);
-    const qinfoCount = okList.filter((r) => r.qinfo_ok).length;
-    const qinfoTip = qinfoCount ? `，qinfo 详情 ${qinfoCount} 个` : "";
+    const profileCount = okList.filter((r) => r.web_profile_source).length;
+    const profileTip = profileCount ? `，网页群资料 ${profileCount} 个` : "";
     const matchedTip = res.auto_matched
       ? `，自动匹配 ${res.auto_matched} 条候选映射`
       : "";
     emit(
       "toast",
-      `同步完成：${okList.length} 个群，共缓存 ${totalSaved} 名成员${qinfoTip}${matchedTip}`,
+      `同步完成：${okList.length} 个群，共缓存 ${totalSaved} 名成员${profileTip}${matchedTip}`,
       "success",
     );
     await load();
   } catch (error) {
     emit("toast", error?.message || "同步网页成员失败", "error");
   } finally {
+    await refreshWebSession();
     syncingWeb.value = false;
   }
 }
@@ -1180,7 +1218,17 @@ async function applyMemberMatches() {
   }
 }
 
-onBeforeUnmount(stopQrPoll);
+onMounted(() => {
+  pollWebSession();
+  webSessionTimer = setInterval(pollWebSession, 15_000);
+  document.addEventListener("visibilitychange", pollWebSession);
+});
+onBeforeUnmount(() => {
+  closeQrDialog();
+  webSessionRequest += 1;
+  clearInterval(webSessionTimer);
+  document.removeEventListener("visibilitychange", pollWebSession);
+});
 watch(() => [props.appid, props.refreshKey], load, { immediate: true });
 </script>
 

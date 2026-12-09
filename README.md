@@ -8,7 +8,7 @@
 ## 功能
 
 - **多官机自动发现与隔离**：自动识别 AstrBot 中所有 `qq_official` 与 `qq_official_webhook` 适配器实例，自动从官方 `GET /users/@me` 的 `share_url` 提取 Bot 真实 QQ 号；所有身份映射与群配对按 `AppID` 隔离存储于单一 SQLite 数据库，实例改名或切换 WebSocket / Webhook 不丢数据。
-- **纯 HTTPS 网页扫码与持久化登录态**：后端直接通过 HTTPS 完成 `qun.qq.com` 扫码登录（无需浏览器、NapCat 或 OneBot），抓取群列表、群成员真实 QQ 快照及好友列表，并支持 `qinfo.clt.qq.com` 群资料探测；登录态自动持久化至后端数据目录，重启后自动恢复。
+- **纯 HTTPS 网页扫码与持久化登录态**：后端直接通过 HTTPS 完成 `qun.qq.com` 扫码登录（无需浏览器、NapCat 或 OneBot），抓取群列表、群成员真实 QQ 快照、好友列表及 `admin.qun.qq.com` 群简介；登录态自动持久化至后端数据目录，重启后自动恢复。
 - **多维度统一验证与自动匹配**：
   - **自动群配对**：综合 Bot 在群存在性、Bot 入群时间戳、Bot 管理员状态、群名、群简介/分类/标签、群人数与已确认成员重合度，自动完成 `group_openid ↔ 真实群号` 配对。
   - **自动成员匹配**：结合 **头像像素相似度（dHash + RGB 缩略图 MAD，零官机接口权限即可比对）**、入群时间、发言时间、群名片、昵称与群角色六维信号，按可配置置信度阈值自动确认高置信映射，且绝不覆盖已确认记录。
@@ -40,7 +40,7 @@
 | **身份映射** | 查看、检索、筛选、手动新增/编辑、导入/导出 `OpenID ↔ QQ 号` 映射；支持已观测未映射成员头像一键匹配与高置信批量确认，悬停即可双头像对比。 |
 | **群配对与同步** | `qun.qq.com` 扫码登录与会话管理、管理员群列表与好友列表抓取、自动群配对建议与确认、单群多信号成员匹配预览与写回。 |
 | **Bot 与菜单面板** | 查看 Bot 实时资料与已加入频道、查看/覆盖 Bot 真实 QQ；可视化或 JSON 编辑单聊自定义菜单（`/v2/menu`，支持折叠子菜单）与指令面板（`/v2/panels`）。 |
-| **接口诊断** | 分栏测试 **官机 API v2** 与 **QQ 网页端接口**（`qun.qq.com`、`qinfo.clt.qq.com`、`q.qlogo.cn`）的真实连通性、权限状态与原始返回体。 |
+| **接口诊断** | 分栏测试 **官机 API v2** 与 **QQ 网页端接口**（`qun.qq.com`、`admin.qun.qq.com`、`q.qlogo.cn`）的真实连通性、权限状态与原始返回体。 |
 | **配置** | 集中管理聊天注入、自动拉取与发现、匹配阈值与网络超时等全部设置，支持热生效与一键恢复默认。 |
 
 ## 统一验证与自动匹配体系
@@ -52,7 +52,7 @@
 | Bot 存在性 | `/users/@me` 解析的 `robot_uin` / 昵称 | `search_group_members` 成员列表 |
 | Bot 入群时间 | `/v2/groups/{group_openid}/bot_state` | Bot 在群成员列表中的 `join_time` |
 | Bot 管理员身份 | `/v2/groups/{group_openid}/bot_state` | Bot 在群成员列表中的 `role` |
-| 群基础资料 | `/v2/groups/{group_openid}/info`（群名、人数、简介、分类、标签） | `get_group_list` / 成员总数 / `qinfo.clt.qq.com` |
+| 群基础资料 | `/v2/groups/{group_openid}/info`（群名、人数、简介、分类、标签） | `qun.qq.com` 群列表及成员总数，`admin.qun.qq.com` 群名、群主和简介。 |
 | 成员重合度 | 已确认用户映射与观测成员 | 群成员快照 |
 
 ### 成员匹配信号（`user_openid / member_openid ↔ QQ 号`）

@@ -29,6 +29,8 @@ from .core.bots import OFFICIAL_ADAPTER_NAMES, OfficialBotResolver
 from .core.llm_injector import inject_verified_qq_into_llm_request
 from .core.matcher import match_group_members, match_groups_automatically
 from .core.models import (
+    GroupMappingRecord,
+    OfficialAPIResult,
     PluginSettings,
     load_or_migrate_settings_file,
     load_settings,
@@ -53,7 +55,7 @@ def _read_plugin_version() -> str:
                 return line.partition(":")[2].strip()
     except OSError:
         pass
-    return "0.2.2"
+    return "0.2.3"
 
 
 @register(
@@ -225,7 +227,9 @@ class QQOfficialPlusPlugin(Star):
 
     async def refresh_group_official_metadata(
         self, appid: str, group_openid: str, *, force: bool = False
-    ) -> Any:
+    ) -> tuple[
+        GroupMappingRecord | None, OfficialAPIResult | None, OfficialAPIResult | None
+    ]:
         """Fetch official ``/info`` and ``/bot_state`` for one group and persist metadata.
 
         Throttled per ``(appid, group_openid)`` for one hour unless ``force=True``.
@@ -248,9 +252,14 @@ class QQOfficialPlusPlugin(Star):
             if last is not None and (now - last) < USER_INFO_CACHE_TTL_SEC:
                 return None, None, None
         self._group_info_checked_at[cache_key] = now
+        return await self.sync_official_group_metadata(appid, clean_gid)
 
-        info_res = await self.official_client.get_group_info(appid, clean_gid)
-        state_res = await self.official_client.get_group_bot_state(appid, clean_gid)
+    async def sync_official_group_metadata(
+        self, appid: str, group_openid: str
+    ) -> tuple[GroupMappingRecord, OfficialAPIResult, OfficialAPIResult]:
+        """Fetch and store the official group and bot metadata."""
+        info_res = await self.official_client.get_group_info(appid, group_openid)
+        state_res = await self.official_client.get_group_bot_state(appid, group_openid)
 
         group_name: str | None = None
         member_count: int | None = None
@@ -311,7 +320,7 @@ class QQOfficialPlusPlugin(Star):
 
         updated = await self.store.upsert_group(
             appid,
-            clean_gid,
+            group_openid,
             group_name=group_name,
             member_count=member_count,
             bot_is_admin=bot_is_admin,
@@ -469,6 +478,39 @@ class QQOfficialPlusPlugin(Star):
             bot_probe_by_group=bot_probe_by_group,
         )
 
+    async def sync_web_group_profile(
+        self, group_qq: str, *, member_count: int | None, max_member_count: int | None
+    ) -> str | None:
+        """Save group metadata obtained from QQ web endpoints for group pairing."""
+        group = next(
+            (
+                item
+                for item in self.web_qun.get_cached_group_list()
+                if item.get("group_qq") == group_qq
+            ),
+            {},
+        )
+        await self.store.upsert_web_group_profile(
+            group_qq,
+            group_name=group.get("group_name") or None,
+            owner_qq=group.get("owner") or None,
+            member_count=member_count,
+            max_member_count=max_member_count,
+        )
+
+        details = await self.web_qun.fetch_group_info_brief(group_qq)
+        if not details["ok"]:
+            return None
+
+        profile = details["profile"]
+        await self.store.upsert_web_group_profile(
+            group_qq,
+            group_name=profile.get("group_name") or None,
+            owner_qq=profile.get("owner_qq") or None,
+            intro=profile.get("intro"),
+        )
+        return "qun_group_brief"
+
     async def ensure_web_group_members(
         self, group_qq: str, *, force_refresh: bool = False
     ) -> list[dict[str, Any]]:
@@ -504,15 +546,8 @@ class QQOfficialPlusPlugin(Star):
         try:
             fetched = await self.web_qun.fetch_group_members(clean_gc)
             await self.store.replace_web_group_members(clean_gc, fetched["members"])
-            cached_group_map = {
-                str(g.get("group_qq") or ""): g
-                for g in self.web_qun.get_cached_group_list()
-            }
-            g_meta = cached_group_map.get(clean_gc) or {}
-            await self.store.upsert_web_group_profile(
+            await self.sync_web_group_profile(
                 clean_gc,
-                group_name=str(g_meta.get("group_name") or "") or None,
-                owner_qq=str(g_meta.get("owner") or "") or None,
                 member_count=fetched.get("count"),
                 max_member_count=fetched.get("max_count"),
             )

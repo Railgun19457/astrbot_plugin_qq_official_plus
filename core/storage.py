@@ -113,7 +113,6 @@ CREATE TABLE IF NOT EXISTS web_group_profiles (
     class_text TEXT NOT NULL DEFAULT '',
     tags TEXT NOT NULL DEFAULT '[]',
     create_time INTEGER,
-    qinfo_synced_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
 );
 
@@ -1252,7 +1251,6 @@ class MappingStore:
         class_text: str | None = None,
         tags: Sequence[str] | None = None,
         create_time: int | None = None,
-        qinfo_synced: bool = False,
     ) -> None:
         """Persist rich web-side metadata for one numeric QQ group.
 
@@ -1262,11 +1260,10 @@ class MappingStore:
             owner_qq: Optional owner QQ number.
             member_count: Optional member count.
             max_member_count: Optional max capacity.
-            intro: Optional group introduction (from ``qinfo.clt.qq.com``).
+            intro: Optional group introduction.
             class_text: Optional group category text.
             tags: Optional group tags list.
             create_time: Optional group creation Unix timestamp.
-            qinfo_synced: Whether this update came from ``qinfo.clt.qq.com``.
         """
         clean_gc = str(group_qq or "").strip()
         if not clean_gc:
@@ -1320,17 +1317,12 @@ class MappingStore:
                 if create_time is not None
                 else (existing["create_time"] if existing else None)
             )
-            next_qinfo_at = (
-                now
-                if qinfo_synced
-                else (int(existing["qinfo_synced_at"]) if existing else 0)
-            )
             await db.execute(
                 """
                 INSERT INTO web_group_profiles
                     (group_qq, group_name, owner_qq, member_count, max_member_count,
-                     intro, class_text, tags, create_time, qinfo_synced_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     intro, class_text, tags, create_time, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_qq) DO UPDATE SET
                     group_name = excluded.group_name,
                     owner_qq = excluded.owner_qq,
@@ -1340,7 +1332,6 @@ class MappingStore:
                     class_text = excluded.class_text,
                     tags = excluded.tags,
                     create_time = excluded.create_time,
-                    qinfo_synced_at = excluded.qinfo_synced_at,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -1353,7 +1344,6 @@ class MappingStore:
                     next_class,
                     next_tags_json,
                     next_create,
-                    next_qinfo_at,
                     now,
                 ),
             )

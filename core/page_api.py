@@ -12,7 +12,11 @@ from .avatar import official_avatar_url
 from .matcher import match_group_members
 from .models import PluginSettings, settings_to_dict
 from .official_client import parse_rfc3339_to_unix
-from .web_qun import WebQunAuthExpiredError, WebQunError
+from .web_qun import (
+    QUN_GROUP_BRIEF_URL,
+    WebQunAuthExpiredError,
+    WebQunError,
+)
 
 PLUGIN_NAME = "astrbot_plugin_qq_official_plus"
 
@@ -117,11 +121,11 @@ READONLY_DIAGNOSTIC_PROBES: list[dict[str, Any]] = [
         "needs_group": False,
     },
     {
-        "id": "web_qinfo_group",
+        "id": "web_qun_group_brief",
         "group": "web",
-        "label": "网页群详细资料 (qinfo.clt.qq.com 复用探测)",
-        "method": "GET",
-        "path": "https://qinfo.clt.qq.com/cgi-bin/qun_info/get_group_info_all",
+        "label": "网页群简介 (admin.qun.qq.com)",
+        "method": "POST",
+        "path": QUN_GROUP_BRIEF_URL,
         "needs_group": True,
     },
     {
@@ -145,20 +149,6 @@ def _parse_int(value: Any, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
-
-
-def _extract_bot_is_admin(payload: Any) -> bool | None:
-    if not isinstance(payload, dict):
-        return None
-    for key in ("is_admin", "is_group_admin", "admin"):
-        if key in payload and isinstance(payload[key], bool):
-            return payload[key]
-    role = str(payload.get("member_role") or payload.get("role") or "").strip().lower()
-    if role in {"1", "admin", "administrator", "manager"}:
-        return True
-    if role in {"0", "owner", "2", "member", "normal"}:
-        return False
-    return None
 
 
 class QQOfficialPlusPageAPI:
@@ -303,6 +293,12 @@ class QQOfficialPlusPageAPI:
                 self.page_web_logout,
                 ["POST"],
                 "Logout active qun.qq.com session",
+            ),
+            (
+                "/page/web/session",
+                self.page_web_session,
+                ["GET"],
+                "Get or verify qun.qq.com session status",
             ),
             (
                 "/page/web/groups",
@@ -813,7 +809,6 @@ class QQOfficialPlusPageAPI:
             return error_response("缺少 appid 参数", status_code=400)
         groups = await self.plugin.store.list_groups(appid)
         snapshots = await self.plugin.store.list_web_snapshot_summaries()
-        profiles = await self.plugin.store.list_web_group_profiles()
         stats = await self.plugin.store.get_stats(appid)
         snap_by_qq = {item["group_qq"]: item for item in snapshots}
 
@@ -828,10 +823,8 @@ class QQOfficialPlusPageAPI:
                 1 for row in observed if row.get("source") == "official_api"
             )
             snap = snap_by_qq.get(grp.group_qq) if grp.group_qq else None
-            prof = profiles.get(grp.group_qq) if grp.group_qq else None
             item["web_member_count"] = snap["member_count"] if snap else 0
             item["web_synced_at"] = snap["synced_at"] if snap else 0
-            item["web_qinfo_synced"] = bool(prof and prof.get("qinfo_synced_at"))
             enriched_groups.append(item)
 
         return json_response(
@@ -887,62 +880,11 @@ class QQOfficialPlusPageAPI:
         if not appid or not group_openid:
             return error_response("缺少 appid 或 group_openid", status_code=400)
 
-        info_res = await self.plugin.official_client.get_group_info(appid, group_openid)
-        state_res = await self.plugin.official_client.get_group_bot_state(
-            appid, group_openid
-        )
-
-        group_name: str | None = None
-        member_count: int | None = None
-        group_finger_memo: str | None = None
-        group_class_text: str | None = None
-        group_tags: list[str] | None = None
-        if info_res.ok and isinstance(info_res.data, dict):
-            raw_name = str(info_res.data.get("group_name") or "").strip()
-            if raw_name:
-                group_name = raw_name
-            raw_count = info_res.data.get(
-                "group_member_num", info_res.data.get("member_count")
-            )
-            if raw_count is not None:
-                try:
-                    member_count = int(raw_count)
-                except (TypeError, ValueError):
-                    member_count = None
-            if "group_finger_memo" in info_res.data:
-                group_finger_memo = str(
-                    info_res.data.get("group_finger_memo") or ""
-                ).strip()
-            if "group_class_text" in info_res.data:
-                group_class_text = str(
-                    info_res.data.get("group_class_text") or ""
-                ).strip()
-            if isinstance(info_res.data.get("group_tags"), list):
-                group_tags = [
-                    str(t).strip()
-                    for t in info_res.data["group_tags"]
-                    if str(t).strip()
-                ]
-
-        bot_is_admin = _extract_bot_is_admin(state_res.data) if state_res.ok else None
-        bot_joined_at = (
-            parse_rfc3339_to_unix(
-                state_res.data.get("joined_at") or state_res.data.get("join_time")
-            )
-            if state_res.ok and isinstance(state_res.data, dict)
-            else None
-        )
-        updated_group = await self.plugin.store.upsert_group(
-            appid,
-            group_openid,
-            group_name=group_name,
-            member_count=member_count,
-            bot_is_admin=bot_is_admin,
-            group_finger_memo=group_finger_memo,
-            group_class_text=group_class_text,
-            group_tags=group_tags,
-            bot_joined_at=bot_joined_at,
-        )
+        (
+            updated_group,
+            info_res,
+            state_res,
+        ) = await self.plugin.sync_official_group_metadata(appid, group_openid)
 
         members_result: dict[str, Any] | None = None
         saved_members = 0
@@ -1175,6 +1117,20 @@ class QQOfficialPlusPageAPI:
         await self.plugin.web_qun.logout()
         return json_response({"web_session": self.plugin.web_qun.get_session_status()})
 
+    async def page_web_session(self):
+        verify = request.query.get("verify") == "1"
+        if verify:
+            await self.plugin.web_qun.verify_session()
+        session = self.plugin.web_qun.get_session_status()
+        data = {"web_session": session}
+        if verify and not session["logged_in"]:
+            return error_response(
+                "QQ 群管理网页未登录或登录已失效，请扫码。",
+                status_code=400,
+                data=data,
+            )
+        return json_response(data)
+
     async def page_web_groups(self):
         refresh = str(request.query.get("refresh", "1")).strip() not in {
             "0",
@@ -1238,11 +1194,6 @@ class QQOfficialPlusPageAPI:
 
         appid = str(body.get("appid") or "").strip()
         auto_match = bool(body.get("auto_match", True))
-        cached_group_map = {
-            str(g.get("group_qq") or ""): g
-            for g in self.plugin.web_qun.get_cached_group_list()
-        }
-
         results: list[dict[str, Any]] = []
         total_auto_matched = 0
         for gc in group_qqs[:30]:
@@ -1251,30 +1202,11 @@ class QQOfficialPlusPageAPI:
                 saved = await self.plugin.store.replace_web_group_members(
                     gc, fetched["members"]
                 )
-                g_meta = cached_group_map.get(gc) or {}
-                await self.plugin.store.upsert_web_group_profile(
+                profile_source = await self.plugin.sync_web_group_profile(
                     gc,
-                    group_name=str(g_meta.get("group_name") or "") or None,
-                    owner_qq=str(g_meta.get("owner") or "") or None,
                     member_count=fetched.get("count"),
                     max_member_count=fetched.get("max_count"),
                 )
-                # Opportunistically try qinfo.clt.qq.com without breaking qun.qq.com auth.
-                qinfo_res = await self.plugin.web_qun.fetch_group_info_qinfo(gc)
-                if qinfo_res.get("ok") and isinstance(qinfo_res.get("profile"), dict):
-                    prof = qinfo_res["profile"]
-                    await self.plugin.store.upsert_web_group_profile(
-                        gc,
-                        group_name=prof.get("group_name") or None,
-                        owner_qq=prof.get("owner_qq") or None,
-                        member_count=prof.get("member_count"),
-                        max_member_count=prof.get("max_member_count"),
-                        intro=prof.get("intro"),
-                        class_text=prof.get("class_text"),
-                        tags=prof.get("tags"),
-                        create_time=prof.get("create_time"),
-                        qinfo_synced=True,
-                    )
                 matched_cnt = 0
                 if appid and self.plugin.settings.auto_pair_groups_on_sync:
                     await self.plugin.auto_pair_high_confidence_groups(appid)
@@ -1293,7 +1225,7 @@ class QQOfficialPlusPageAPI:
                         "saved": saved,
                         "pages": fetched["pages"],
                         "auto_matched": matched_cnt,
-                        "qinfo_ok": bool(qinfo_res.get("ok")),
+                        "web_profile_source": profile_source,
                     }
                 )
             except WebQunAuthExpiredError as exc:
@@ -1514,7 +1446,7 @@ class QQOfficialPlusPageAPI:
                 )
             elif pid == "join_strategies":
                 res = await self.plugin.official_client.list_join_strategies(appid)
-            elif pid == "web_qinfo_group":
+            elif pid == "web_qun_group_brief":
                 paired_qq = (
                     await self.plugin.store.resolve_group_qq(appid, group_openid)
                 ) or ""
@@ -1525,24 +1457,25 @@ class QQOfficialPlusPageAPI:
                             "label": probe["label"],
                             "path": probe["path"],
                             "skipped": True,
-                            "reason": "目标群尚未配对真实 QQ 群号，无法探测 qinfo.clt.qq.com",
+                            "reason": "目标群尚未配对真实 QQ 群号，无法查询网页群资料。",
                         }
                     )
                     continue
-                qres = await self.plugin.web_qun.fetch_group_info_qinfo(paired_qq)
+                await self.plugin.web_qun.verify_session()
+                brief = await self.plugin.web_qun.fetch_group_info_brief(paired_qq)
                 results.append(
                     {
                         "id": pid,
                         "label": probe["label"],
-                        "path": f"{probe['path']}?gc={paired_qq}",
+                        "path": probe["path"],
                         "skipped": False,
-                        "ok": bool(qres.get("ok")),
-                        "code": str(qres.get("code") or "error"),
-                        "message": str(qres.get("message") or ""),
-                        "http_status": qres.get("http_status"),
-                        "qq_code": qres.get("raw_ec"),
+                        "ok": bool(brief.get("ok")),
+                        "code": str(brief.get("code") or "error"),
+                        "message": str(brief.get("message") or ""),
+                        "http_status": brief.get("http_status"),
+                        "qq_code": brief.get("raw_ec"),
                         "trace_id": None,
-                        "data": qres.get("profile") or qres.get("raw"),
+                        "data": brief.get("profile") or brief.get("raw"),
                     }
                 )
                 continue
@@ -1572,7 +1505,11 @@ class QQOfficialPlusPageAPI:
                             "path": probe["path"],
                             "skipped": False,
                             "ok": False,
-                            "code": "web_error",
+                            "code": (
+                                "not_logged_in"
+                                if isinstance(exc, WebQunAuthExpiredError)
+                                else "web_error"
+                            ),
                             "message": str(exc),
                             "http_status": None,
                             "qq_code": None,
@@ -1593,4 +1530,9 @@ class QQOfficialPlusPageAPI:
                     **res.to_dict(),
                 }
             )
-        return json_response({"results": results})
+        return json_response(
+            {
+                "results": results,
+                "web_session": self.plugin.web_qun.get_session_status(),
+            }
+        )
