@@ -411,6 +411,24 @@
             class="mb-3"
           />
           <v-select
+            v-if="bindingCandidates.length"
+            :model-value="selectedBindingCandidate"
+            :items="bindingCandidates"
+            label="群内匹配候选"
+            variant="outlined"
+            density="comfortable"
+            hide-details
+            class="mb-3"
+            @update:model-value="editDialog.form.qq = $event"
+          />
+          <p
+            v-else-if="candidateLookupMessage"
+            class="text-body-2 text-medium-emphasis mb-3"
+            role="status"
+          >
+            {{ candidateLookupMessage }}
+          </p>
+          <v-select
             v-model="editDialog.form.status"
             label="状态"
             :items="[
@@ -525,6 +543,7 @@ const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize))
 const editDialog = reactive({
   open: false,
   isNew: true,
+  observedMember: null,
   form: {
     openid: "",
     qq: "",
@@ -533,6 +552,20 @@ const editDialog = reactive({
     group_card: "",
     remark: "",
   },
+});
+
+const bindingCandidates = ref([]);
+const candidateLookupMessage = ref("");
+const selectedBindingCandidate = computed(() => {
+  const qq = editDialog.form.qq.trim();
+  return bindingCandidates.value.some((item) => item.value === qq) ? qq : null;
+});
+const candidateLookupMember = computed(() => {
+  const obs = editDialog.observedMember;
+  if (!editDialog.open || !obs?.group_openid || !obs.group_qq) {
+    return null;
+  }
+  return editDialog.form.openid.trim() === obs.openid ? obs : null;
 });
 
 const importDialog = reactive({
@@ -623,6 +656,7 @@ function goPage(nextPage) {
 }
 
 function openEditDialog(row) {
+  editDialog.observedMember = null;
   if (row) {
     editDialog.isNew = false;
     editDialog.form = {
@@ -649,6 +683,7 @@ function openEditDialog(row) {
 
 function bindFromObserved(obs) {
   editDialog.isNew = true;
+  editDialog.observedMember = obs;
   editDialog.form = {
     openid: obs.openid,
     qq: "",
@@ -659,6 +694,53 @@ function bindFromObserved(obs) {
   };
   editDialog.open = true;
 }
+
+watch(candidateLookupMember, async (obs, _, onCleanup) => {
+  bindingCandidates.value = [];
+  candidateLookupMessage.value = "";
+  if (!obs) return;
+
+  let active = true;
+  onCleanup(() => {
+    active = false;
+  });
+
+  candidateLookupMessage.value = "正在查找群内匹配候选…";
+  try {
+    const preview = await apiPost("page/groups/member-match-preview", {
+      appid: props.appid,
+      group_openid: obs.group_openid,
+      member_openid: obs.openid,
+    });
+    if (!active) return;
+
+    const conflict = preview.conflicts?.find((item) => item.openid === obs.openid);
+    const match = preview.matches?.find((item) => item.openid === obs.openid);
+    const candidates = [...(conflict?.candidates || [])];
+    if (match) {
+      candidates.push({
+        qq: match.qq,
+        nick: match.nickname,
+        card: match.group_card,
+        rule: match.rule,
+      });
+    }
+    bindingCandidates.value = candidates.map((candidate) => {
+      const names = [...new Set([candidate.card, candidate.nick].filter(Boolean))];
+      return {
+        title: [candidate.qq, ...names].join(" · "),
+        value: candidate.qq,
+        props: {
+          prependAvatar: qqAvatarUrl(candidate.qq),
+          subtitle: conflict && candidates.length === 1 ? conflict.reason : candidate.rule,
+        },
+      };
+    });
+    candidateLookupMessage.value = bindingCandidates.value.length ? "" : "暂无群内匹配候选";
+  } catch {
+    if (active) candidateLookupMessage.value = "群内匹配候选加载失败";
+  }
+});
 
 async function avatarMatchObserved(obs) {
   busy.value = true;

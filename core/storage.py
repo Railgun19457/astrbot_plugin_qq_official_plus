@@ -1598,25 +1598,28 @@ class MappingStore:
         return result
 
     async def list_observed_members(
-        self, appid: str, group_openid: str
+        self, appid: str, group_openid: str, *, openid: str = ""
     ) -> list[dict[str, Any]]:
         """List official-side observed members for one group.
 
         Args:
             appid: Official Bot AppID.
             group_openid: Target group OpenID.
+            openid: Optional exact member OpenID to look up.
 
         Returns:
             List of observed member dictionaries.
         """
         db = await self._db()
-        async with db.execute(
-            """
+        query = """
             SELECT * FROM observed_members
             WHERE appid = ? AND group_openid = ?
-            ORDER BY last_seen_at DESC
-            """,
-            (appid, group_openid),
-        ) as cursor:
+        """
+        params = (appid, group_openid)
+        if openid:
+            query += " AND openid = ?"
+            params += (openid,)
+        query += " ORDER BY last_seen_at DESC"
+        async with db.execute(query, params) as cursor:
             rows = await cursor.fetchall()
         return [dict(row) for row in rows]

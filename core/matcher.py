@@ -65,6 +65,7 @@ def match_group_members(
     avatar_signals: dict[str, dict[str, dict[str, Any]]] | None = None,
     appid: str = "",
     exclude_uins: set[str] | None = None,
+    all_conflict_candidates: bool = False,
 ) -> dict[str, Any]:
     """Match official-side members against web-scraped QQ members with structured evidence.
 
@@ -83,6 +84,7 @@ def match_group_members(
             (``confidence >= 0.95``) default to ``suggested_status='confirmed'``.
         avatar_signals: Optional ``openid -> {uin -> compare_dict}`` map from ``AvatarMatcher``.
         appid: Official Bot AppID (used to synthesize fallback OpenID avatar URLs).
+        all_conflict_candidates: Include every top-tier candidate instead of the first five.
 
     Returns:
         Preview dict with ``matches``, ``conflicts``, ``already_confirmed``,
@@ -399,6 +401,9 @@ def match_group_members(
             )
             continue
         if len(candidates) > 1:
+            displayed_candidates = (
+                candidates if all_conflict_candidates else candidates[:5]
+            )
             conflicts.append(
                 {
                     "openid": openid,
@@ -415,7 +420,7 @@ def match_group_members(
                             "rule": rule,
                             "evidence": ev,
                         }
-                        for _, _, rule, ev, web, _ in candidates[:5]
+                        for _, _, rule, ev, web, _ in displayed_candidates
                     ],
                 }
             )

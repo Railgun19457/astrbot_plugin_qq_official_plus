@@ -55,7 +55,7 @@ def _read_plugin_version() -> str:
                 return line.partition(":")[2].strip()
     except OSError:
         pass
-    return "0.2.3"
+    return "0.2.4"
 
 
 @register(

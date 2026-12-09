@@ -988,6 +988,7 @@ class QQOfficialPlusPageAPI:
         appid = str(body.get("appid") or "").strip()
         group_openid = str(body.get("group_openid") or "").strip()
         group_qq = str(body.get("group_qq") or "").strip()
+        member_openid = str(body.get("member_openid") or "").strip()
         enrich_user_info = bool(body.get("enrich_user_info", False))
         use_avatar = bool(
             body.get("use_avatar", self.plugin.settings.enable_avatar_matching)
@@ -1004,7 +1005,11 @@ class QQOfficialPlusPageAPI:
                 "该群尚未配对真实 QQ 群号，请先配对群号。", status_code=400
             )
 
-        observed = await self.plugin.store.list_observed_members(appid, group_openid)
+        observed = await self.plugin.store.list_observed_members(
+            appid, group_openid, openid=member_openid
+        )
+        if member_openid and not observed:
+            return error_response("未找到该群成员的观察记录", status_code=404)
         enrich_summary: dict[str, int] | None = None
         if enrich_user_info and observed:
             e_ok = 0
@@ -1021,7 +1026,7 @@ class QQOfficialPlusPageAPI:
                     e_no_friend += 1
             enrich_summary = {"enriched": e_ok, "no_friend": e_no_friend}
             observed = await self.plugin.store.list_observed_members(
-                appid, group_openid
+                appid, group_openid, openid=member_openid
             )
 
         web_members = await self.plugin.ensure_web_group_members(group_qq)
@@ -1053,6 +1058,7 @@ class QQOfficialPlusPageAPI:
             avatar_signals=avatar_signals,
             appid=appid,
             exclude_uins=exclude_uins,
+            all_conflict_candidates=bool(member_openid),
         )
         preview["group_openid"] = group_openid
         preview["group_qq"] = group_qq
