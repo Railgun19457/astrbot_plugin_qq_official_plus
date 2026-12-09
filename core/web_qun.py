@@ -246,16 +246,19 @@ class WebQunManager:
             "cached_group_count": len(self._cached_groups),
         }
 
-    async def verify_session(self) -> None:
-        """Check qun.qq.com on demand, sharing the cooldown with regular requests."""
+    async def verify_session(self, *, force: bool = False) -> bool | None:
+        """Check qun.qq.com and return None if no request was needed."""
         if not self.get_session_status()["logged_in"]:
             return
         now = time.monotonic()
-        if now - self._last_auth_check < AUTH_CHECK_INTERVAL:
+        if not force and now - self._last_auth_check < AUTH_CHECK_INTERVAL:
             return
         self._last_auth_check = now
-        with suppress(WebQunError):
+        try:
             await self._post_qun_form(QUN_GROUP_LIST_URL, {})
+        except WebQunError:
+            return False
+        return True
 
     async def close(self) -> None:
         """Close all pending and active aiohttp sessions without deleting persisted cookies."""

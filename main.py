@@ -44,6 +44,7 @@ from .core.web_qun import WebQunError, WebQunManager
 
 USER_INFO_CACHE_TTL_SEC = 3600
 WEB_AUTO_SYNC_COOLDOWN_SEC = 300
+WEB_SESSION_KEEPALIVE_INTERVAL_SEC = 30 * 60
 
 
 def _read_plugin_version() -> str:
@@ -55,7 +56,7 @@ def _read_plugin_version() -> str:
                 return line.partition(":")[2].strip()
     except OSError:
         pass
-    return "0.2.3"
+    return "0.2.4-beta.1"
 
 
 @register(
@@ -90,6 +91,7 @@ class QQOfficialPlusPlugin(Star):
         self._auto_pair_checked_at: dict[str, float] = {}
         self._web_members_synced_at: dict[str, float] = {}
         self._web_friends_synced_at: float = 0.0
+        self._web_keepalive_task: asyncio.Task[None] | None = None
         self.public_api = QQOfficialPlusPublicAPI(self)
         self.page_api = QQOfficialPlusPageAPI(self)
         self.page_api.register()
@@ -157,6 +159,7 @@ class QQOfficialPlusPlugin(Star):
             if bot.online and (not bot.bot_qq or not bot.bot_name):
                 with suppress(Exception):
                     await self.refresh_bot_profile(bot.appid)
+        self._web_keepalive_task = asyncio.create_task(self._run_web_keepalive())
         logger.info(
             "astrbot_plugin_qq_official_plus initialized (db=%s, discovered_bots=%d, web_session_restored=%s)",
             self.store.db_path,
@@ -166,9 +169,25 @@ class QQOfficialPlusPlugin(Star):
 
     async def terminate(self) -> None:
         """Release HTTP sessions and SQLite connection on plugin unload."""
+        if self._web_keepalive_task is not None:
+            self._web_keepalive_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._web_keepalive_task
+            self._web_keepalive_task = None
         await self.avatar_matcher.close()
         await self.web_qun.close()
         await self.store.close()
+
+    async def _run_web_keepalive(self) -> None:
+        """Periodically query the group list using the active web session."""
+        while True:
+            await asyncio.sleep(WEB_SESSION_KEEPALIVE_INTERVAL_SEC)
+            result = await self.web_qun.verify_session(force=True)
+            if result is not None:
+                logger.info(
+                    "QQ Group Web keepalive query %s",
+                    "succeeded" if result else "failed",
+                )
 
     async def enrich_user_profile(
         self, appid: str, openid: str, *, force: bool = False
