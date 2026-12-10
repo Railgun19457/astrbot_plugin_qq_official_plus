@@ -14,11 +14,11 @@
   - **自动成员匹配**：结合 **头像像素相似度（dHash + RGB 缩略图 MAD，零官机接口权限即可比对）**、入群时间、发言时间、群名片、昵称与群角色六维信号，按可配置置信度阈值自动确认高置信映射，且绝不覆盖已确认记录。
 - **官机 API v2 封装与可视化管理**：复用 AstrBot 适配器鉴权，保留 HTTP 状态码、腾讯业务错误码与 `X-Tps-trace-ID`；内置单聊自定义菜单（`/v2/menu`，支持一级项、折叠子菜单、开关、跳转链接的可视化与 JSON 双模式编辑）与指令面板（`/v2/panels`）管理。
 - **聊天上下文 QQ 号注入**：通过 `@filter.on_llm_request` 将已确认的发送者 QQ 号（及可选群号、被 `@` 成员 QQ 号）以 `<system_reminder>` 注入 `extra_user_content_parts`，不破坏 AstrBot 会话键、权限体系与 Prompt Cache；支持按会话 UMO / 群号配置黑白名单。
-- **插件间公共 API**：通过 `plugin.public_api` 向其他插件暴露身份解析与全部官机 v2 接口。
+- **插件间公共 API**通过 AstrBot 的 `qq-official-api` 服务提供身份解析与官机 v2 接口。
 
 ## 环境要求
 
-- **AstrBot**：`>= 4.30.0`
+- **AstrBot**：`>= 4.30.4`
 - **已配置并启用至少一个 QQ 官方机器人适配器**：`qq_official` 或 `qq_official_webhook`
 - **Python 依赖**（见 `requirements.txt`）：`aiohttp>=3.9.0`、`aiosqlite>=0.20.0`、`Pillow>=10.0.0`
 
@@ -94,18 +94,30 @@
 
 ## 插件间公共 API
 
-其他插件建议每次动态获取 `plugin.public_api`，避免插件热重载后持有旧引用：
+在调用时通过 AstrBot 的服务注册表获取 `qq-official-api`。重新获取句柄即可调用热重载后的提供方。
 
 ```python
-meta = self.context.get_registered_star("astrbot_plugin_qq_official_plus")
-api = getattr(meta.star_cls, "public_api", None) if meta and meta.activated else None
-if api:
-    # 严格只返回已确认的真实 QQ 号（未确认或不存在返回 None）
-    qq = await api.resolve_qq(event.get_platform_id(), event.get_sender_id())
-    # 群号互查
-    group_qq = await api.resolve_group_qq(event.get_platform_id(), group_openid)
-    # 调用官机接口（所有接口均返回 OfficialAPIResult）
-    res = await api.get_group_info(event.get_platform_id(), group_openid)
+from astrbot.api.star import ServiceUnavailableError
+
+try:
+    api = await self.context.service.require(
+        "railgun19457/astrbot_plugin_qq_official_plus", "qq-official-api", timeout=0
+    )
+    mapping = await api.get_mapping(event.get_platform_id(), event.get_sender_id())
+except ServiceUnavailableError:
+    mapping = None
+```
+
+`get_mapping()` 返回含 `qq`、`status`、`source` 等字段的字典，缺少记录时返回 `None`。`list_official_bots()` 返回字典列表。调用官机 v2 接口或写入映射时，结果字典包含 `ok`、`code`、`message`、`data`、`http_status`、`qq_code` 和 `trace_id`。从旧版迁移时，将 `plugin.public_api` 换成服务句柄，并将 `mapping.qq`、`res.ok` 等属性访问改为 `mapping["qq"]`、`res["ok"]`。
+
+完整方法签名见 [服务契约](service_protocol.py)。需要类型检查和补全时，可以将 [类型存根](contract/qq-official-api/__init__.pyi) 复制到调用方的 `typings/qq_official_contract/__init__.pyi`，并在 `TYPE_CHECKING` 下导入 `QQOfficialService`。
+
+如果消费插件必须依赖官机增强才能运行，可在消费方的 `metadata.yaml` 声明硬依赖。下例假设调用方验证了 `0.3.x` 的兼容性。
+
+```yaml
+astrbot_version: ">=4.30.4"
+dependencies:
+  railgun19457/astrbot_plugin_qq_official_plus: ">=0.3,<0.4"
 ```
 
 | 分类 | 主要方法 |

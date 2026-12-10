@@ -7,7 +7,48 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
+
+
+class OfficialAPIResponse(TypedDict):
+    """Response envelope for an API operation, including upstream diagnostics."""
+
+    ok: bool
+    code: str
+    message: str
+    data: Any
+    http_status: int | None
+    qq_code: int | None
+    trace_id: str | None
+
+
+class BotInstanceData(TypedDict):
+    """Serializable metadata for a discovered QQ Official bot instance."""
+
+    appid: str
+    platform_id: str
+    adapter_type: str
+    online: bool
+    bot_name: str
+    bot_avatar: str
+    bot_qq: str
+    updated_at: int
+
+
+class UserMappingData(TypedDict):
+    """Serializable OpenID-to-QQ mapping with status and provenance."""
+
+    appid: str
+    openid: str
+    qq: str
+    status: str
+    source: str
+    confidence: float
+    nickname: str
+    group_card: str
+    remark: str
+    confirmed_at: int | None
+    updated_at: int
 
 
 @dataclass(slots=True)
@@ -33,7 +74,7 @@ class OfficialAPIResult:
     qq_code: int | None = None
     trace_id: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> OfficialAPIResponse:
         """Serialize the result into a plain JSON-friendly dictionary.
 
         Returns:
@@ -63,7 +104,7 @@ class BotInstanceInfo:
     bot_qq: str = ""
     updated_at: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> BotInstanceData:
         """Serialize instance info to a dictionary.
 
         Returns:
@@ -97,7 +138,7 @@ class UserMappingRecord:
     confirmed_at: int | None = None
     updated_at: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> UserMappingData:
         """Serialize mapping record to a dictionary.
 
         Returns:

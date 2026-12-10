@@ -8,6 +8,7 @@ from typing import Any
 
 from astrbot.api.web import error_response, json_response, request
 
+from ..service_protocol import QQ_OFFICIAL_API_VERSION
 from .avatar import official_avatar_url
 from .matcher import match_group_members
 from .models import PluginSettings, settings_to_dict
@@ -406,7 +407,7 @@ class QQOfficialPlusPageAPI:
             {
                 "plugin_name": PLUGIN_NAME,
                 "plugin_version": self.plugin.plugin_version,
-                "api_version": self.plugin.public_api.API_VERSION,
+                "api_version": QQ_OFFICIAL_API_VERSION,
                 "bots": [bot.to_dict() for bot in bots],
                 "default_appid": default_appid,
                 "web_session": self.plugin.web_qun.get_session_status(),

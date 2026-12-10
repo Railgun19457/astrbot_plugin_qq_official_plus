@@ -1,7 +1,7 @@
 """AstrBot QQ Official Plus plugin entry point.
 
 Provides:
-1. Full QQ Official Bot API v2 client wrapper and cross-plugin ``public_api``;
+1. QQ Official Bot API v2 and identity mappings via an AstrBot plugin service;
 2. Single-SQLite AppID-isolated OpenID <-> QQ identity mapping and group pairing;
 3. Pure-HTTPS qun.qq.com QR login, web member scraping, and automatic group/member matching;
 4. Optional verified QQ injection into LLM chat context;
@@ -38,9 +38,10 @@ from .core.models import (
 )
 from .core.official_client import OfficialAPIClient, parse_rfc3339_to_unix
 from .core.page_api import PLUGIN_NAME, QQOfficialPlusPageAPI
-from .core.public_api import QQOfficialPlusPublicAPI
+from .core.service import QQOfficialServiceImpl
 from .core.storage import MappingStore
 from .core.web_qun import WebQunError, WebQunManager
+from .service_protocol import QQOfficialService
 
 USER_INFO_CACHE_TTL_SEC = 3600
 WEB_AUTO_SYNC_COOLDOWN_SEC = 300
@@ -55,7 +56,7 @@ def _read_plugin_version() -> str:
                 return line.partition(":")[2].strip()
     except OSError:
         pass
-    return "0.2.5"
+    return "0.3.0"
 
 
 @register(
@@ -90,7 +91,6 @@ class QQOfficialPlusPlugin(Star):
         self._auto_pair_checked_at: dict[str, float] = {}
         self._web_members_synced_at: dict[str, float] = {}
         self._web_friends_synced_at: float = 0.0
-        self.public_api = QQOfficialPlusPublicAPI(self)
         self.page_api = QQOfficialPlusPageAPI(self)
         self.page_api.register()
 
@@ -157,6 +157,12 @@ class QQOfficialPlusPlugin(Star):
             if bot.online and (not bot.bot_qq or not bot.bot_name):
                 with suppress(Exception):
                     await self.refresh_bot_profile(bot.appid)
+        self.context.service.provide(
+            (
+                QQOfficialService,
+                QQOfficialServiceImpl(self.resolver, self.store, self.official_client),
+            )
+        )
         logger.info(
             "astrbot_plugin_qq_official_plus initialized (db=%s, discovered_bots=%d, web_session_restored=%s)",
             self.store.db_path,
