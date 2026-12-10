@@ -601,12 +601,37 @@ function sourceLabel(src) {
   return map[src] || src || "未知";
 }
 
-async function copyText(text) {
+function copyText(text) {
+  // The plugin iframe's sandbox blocks the async Clipboard API.
+  const previousFocus = document.activeElement;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.readOnly = true;
+  Object.assign(textarea.style, {
+    position: "fixed",
+    top: "0",
+    left: "-9999px",
+    opacity: "0",
+  });
+  document.body.append(textarea);
+
+  let copied;
   try {
-    await navigator.clipboard.writeText(text);
-    emit("toast", "已复制到剪贴板", "success");
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    copied = document.execCommand("copy");
   } catch {
-    emit("toast", "当前环境不支持剪贴板写入", "warning");
+    copied = false;
+  } finally {
+    textarea.remove();
+    previousFocus?.focus?.({ preventScroll: true });
+  }
+
+  if (copied) {
+    emit("toast", "已复制到剪贴板", "success");
+  } else {
+    emit("toast", "复制失败", "warning");
   }
 }
 
