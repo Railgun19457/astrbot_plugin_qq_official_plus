@@ -7,7 +7,7 @@ __pycache__/
 *.db-shm
 *.db-wal
 
-# Frontend dependencies & build cache (keep pages/dashboard build output tracked)
+# Frontend dependencies & build cache (keep views/dashboard build output tracked)
 frontend/node_modules/
 frontend/package-lock.json
 frontend/.vite/

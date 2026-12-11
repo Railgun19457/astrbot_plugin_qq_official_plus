@@ -4,9 +4,10 @@
     "short_desc": "QQ Official Bot API v2 & Identity Mapping Console",
     "desc": "QQ Official Bot API v2 client wrapper, multi-bot OpenID-to-QQ identity mapping, web QR sync, and dashboard."
   },
-  "pages": {
+  "views": {
     "dashboard": {
-      "title": "QQ Official Plus"
+      "title": "QQ Official Plus",
+      "description": "Manage bot identity mappings, group pairing, and synchronization settings."
     }
   }
 }

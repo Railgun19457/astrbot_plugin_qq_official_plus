@@ -143,7 +143,7 @@ dependencies:
 
 ### 页面构建
 
-WebUI 页面使用 Vue 3 + Vuetify 3，源码位于 `frontend/`，构建产物位于 `pages/dashboard/`。
+WebUI 页面使用 Vue 3 + Vuetify 3，源码位于 `frontend/`，构建产物位于 `views/dashboard/`。
 
 修改 `frontend/` 后必须重新构建并提交产物，插件安装流程不会执行构建：
 

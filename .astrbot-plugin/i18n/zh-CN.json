@@ -4,9 +4,10 @@
     "short_desc": "QQ 官方机器人 v2 接口封装与身份映射台",
     "desc": "QQ 官方机器人 v2 接口封装、多官机身份映射（OpenID ↔ QQ 号）、网页扫码同步与可视化管理后台"
   },
-  "pages": {
+  "views": {
     "dashboard": {
-      "title": "QQ 官机增强"
+      "title": "QQ 官机增强",
+      "description": "管理官机身份映射、群配对和同步设置。"
     }
   }
 }

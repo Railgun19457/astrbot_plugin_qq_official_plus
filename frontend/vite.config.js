@@ -13,7 +13,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: "../pages/dashboard",
+    outDir: "../views/dashboard",
     emptyOutDir: true,
     chunkSizeWarningLimit: 1500,
   },
