@@ -1090,20 +1090,24 @@ class MappingStore:
             if str(item.get("uin", "")).strip()
         ]
         async with self._lock:
-            await db.execute(
-                "DELETE FROM web_group_members WHERE group_qq = ?",
-                (clean_group_qq,),
-            )
-            if rows:
-                await db.executemany(
-                    """
-                    INSERT INTO web_group_members
-                        (group_qq, uin, nick, card, role, join_time, last_speak_time, synced_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows,
+            try:
+                await db.execute(
+                    "DELETE FROM web_group_members WHERE group_qq = ?",
+                    (clean_group_qq,),
                 )
-            await db.commit()
+                if rows:
+                    await db.executemany(
+                        """
+                        INSERT INTO web_group_members
+                            (group_qq, uin, nick, card, role, join_time, last_speak_time, synced_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
         return len(rows)
 
     async def list_web_group_members(self, group_qq: str) -> list[dict[str, Any]]:
@@ -1392,16 +1396,20 @@ class MappingStore:
             if str(item.get("uin") or "").strip().isdigit()
         ]
         async with self._lock:
-            await db.execute("DELETE FROM web_friends")
-            if rows:
-                await db.executemany(
-                    """
-                    INSERT INTO web_friends (uin, nick, remark, category, synced_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    rows,
-                )
-            await db.commit()
+            try:
+                await db.execute("DELETE FROM web_friends")
+                if rows:
+                    await db.executemany(
+                        """
+                        INSERT INTO web_friends (uin, nick, remark, category, synced_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
         return len(rows)
 
     async def list_web_friends(self) -> list[dict[str, Any]]:

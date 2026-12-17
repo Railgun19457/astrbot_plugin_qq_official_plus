@@ -223,6 +223,9 @@ class PluginSettings:
     enable_avatar_matching: bool = True
     request_timeout_sec: int = 15
     qr_poll_timeout_sec: int = 180
+    full_sync_hours: int = 12
+    refresh_on_member_change: bool = True
+    admin_sessions: list[str] = field(default_factory=list)
 
 
 def load_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
@@ -297,6 +300,9 @@ def load_settings(raw: Mapping[str, Any] | None) -> PluginSettings:
         request_timeout_sec=_bounded_int(
             web.get("request_timeout_sec", 15), 15, 3, 120
         ),
+        full_sync_hours=_bounded_int(web.get("full_sync_hours", 12), 12, 0, 168),
+        refresh_on_member_change=bool(web.get("refresh_on_member_change", True)),
+        admin_sessions=list(dict.fromkeys(_str_list(web.get("admin_sessions")))),
         qr_poll_timeout_sec=_bounded_int(
             web.get("qr_poll_timeout_sec", 180), 180, 30, 600
         ),
@@ -337,6 +343,9 @@ def settings_to_dict(settings: PluginSettings) -> dict[str, Any]:
             "enable_avatar_matching": settings.enable_avatar_matching,
         },
         "web_login": {
+            "full_sync_hours": settings.full_sync_hours,
+            "refresh_on_member_change": settings.refresh_on_member_change,
+            "admin_sessions": list(settings.admin_sessions),
             "request_timeout_sec": settings.request_timeout_sec,
             "qr_poll_timeout_sec": settings.qr_poll_timeout_sec,
         },

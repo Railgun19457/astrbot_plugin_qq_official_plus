@@ -4,9 +4,9 @@
     <section class="panel-card mb-4">
       <div class="section-toolbar mb-2">
         <div>
-          <h2 class="section-title">管理员网页登录与真实群名单抓取</h2>
+          <h2 class="section-title">网页登录与群成员同步</h2>
           <div class="section-subtitle">
-            通过纯 HTTPS 扫码登录 qun.qq.com 抓取真实 QQ 号群名单；扫码 QQ 需与官机 Bot 在同一个群，仅两者共同群聊可正常配对与匹配
+            仅同步扫码账号创建或管理的群成员名单。其他群仍可使用已有快照进行匹配。
           </div>
         </div>
 
@@ -51,7 +51,7 @@
             @click="fetchWebGroups"
           >
             <v-icon icon="$refresh" size="16" :class="{ 'spin-icon': loadingWebGroups }" />
-            <span>拉取管理员群列表</span>
+            <span>刷新群列表</span>
           </button>
 
           <button
@@ -76,12 +76,23 @@
         </div>
       </div>
 
+      <p v-if="localWebSession.logged_in && (sync?.running || sync?.finished_at)" class="section-subtitle mt-3" role="status">
+        <template v-if="sync.running">正在同步好友与群成员 · 已同步 {{ sync.completed }} / {{ sync.total }} 个群</template>
+        <template v-else>最近全量同步 {{ new Date(sync.finished_at * 1000).toLocaleString() }} · 成功 {{ sync.completed }} 个群</template>
+        <span v-if="sync.skipped"> · 无管理权限，跳过 {{ sync.skipped }} 个群</span>
+        <span v-if="sync.errors"> · {{ sync.errors }} 个群同步失败</span>
+        <span v-if="sync.friends_failed"> · 好友同步失败</span>
+        <span v-if="sync.failed"> · 同步中断，请查看日志</span>
+      </p>
+      <p v-if="!localWebSession.logged_in && (webGroups.length || webSnapshots.length || webFriendCount)" class="section-subtitle mt-3">
+        当前使用本地缓存 · {{ webGroups.length }} 个网页群 · {{ webSnapshots.length }} 份成员快照 · {{ webFriendCount }} 位好友。重新扫码后可更新。
+      </p>
       <div v-if="localWebSession.logged_in && webGroups.length" class="web-groups-bar mt-3">
         <div class="web-groups-bar__select">
           <v-autocomplete
             v-model="selectedWebGroupQqs"
             :items="webGroupSelectItems"
-            label="搜索并选择要抓取真实 QQ 成员名单的群（支持输入群号或群名）"
+            label="按群号或群名选择要同步的群"
             multiple
             chips
             closable-chips
@@ -221,11 +232,14 @@
                   {{ grp.web_member_count }} 人
                 </span>
                 <span v-else class="cell-sub">未抓取</span>
+                <div v-if="localWebSession.logged_in && restrictedGroups.has(grp.group_qq)" class="cell-sub">
+                  扫码账号无管理权限
+                </div>
               </td>
               <td class="text-right">
                 <div class="row-actions">
                   <button
-                    v-if="grp.group_qq && localWebSession.logged_in"
+                    v-if="grp.group_qq && localWebSession.logged_in && !restrictedGroups.has(grp.group_qq)"
                     type="button"
                     class="action-btn action-btn--sm"
                     :disabled="syncingWeb"
@@ -291,7 +305,7 @@
             />
             <div class="mt-3 font-weight-medium">{{ qrDialog.message }}</div>
             <div class="cell-sub mt-1">
-              请使用与官机 Bot 在同一群内的 QQ 账号扫码确认（仅两者共同群聊可正常匹配）
+              请使用目标群的群主或管理员账号扫码。
             </div>
           </template>
         </v-card-text>
@@ -388,7 +402,7 @@
             <v-progress-circular indeterminate color="primary" />
           </div>
           <div v-else-if="!autoMatchDialog.suggestions.length" class="empty-cell">
-            暂未找到可自动匹配的候选群。请先拉取管理员群列表并抓取网页成员快照，或先刷新官机群信息。
+            暂未找到可自动匹配的候选群。请先刷新群列表并抓取网页成员快照，或先刷新官机群信息。
           </div>
           <div v-else class="table-wrap">
             <table class="data-table">
@@ -699,7 +713,7 @@ const webSnapshots = ref([]);
 const webFriendCount = ref(0);
 const webGroups = ref([]);
 const selectedWebGroupQqs = ref([]);
-const onlyManagedWebGroups = ref(false);
+const onlyManagedWebGroups = ref(true);
 const localWebSession = reactive({
   logged_in: false,
   auth_expired: false,
@@ -711,18 +725,27 @@ let webSessionRequest = 0;
 let checkingWebSession = false;
 let promptForLogin = true;
 
+const sync = computed(() => localWebSession.sync);
+const restrictedGroups = computed(() => new Set(
+  webGroups.value
+    .filter((g) => g.can_sync_members === false || g.relation === "join")
+    .map((g) => g.group_qq),
+));
+watch(restrictedGroups, (blocked) => {
+  selectedWebGroupQqs.value = selectedWebGroupQqs.value.filter((gc) => !blocked.has(gc));
+});
 const webGroupSelectItems = computed(() =>
   webGroups.value
-    .filter(
-      (g) =>
-        !onlyManagedWebGroups.value ||
-        g.relation === "create" ||
-        g.relation === "manage",
-    )
-    .map((g) => ({
-      title: `${g.group_name || "未命名群"} (${g.group_qq}) [${g.relation}]`,
-      value: g.group_qq,
-    })),
+    .filter((g) => !onlyManagedWebGroups.value || !restrictedGroups.value.has(g.group_qq))
+    .map((g) => {
+      const disabled = restrictedGroups.value.has(g.group_qq);
+      const role = disabled ? "无管理权限" : g.relation === "create" ? "群主" : "管理员";
+      return {
+        title: `${g.group_name || "未命名群"} (${g.group_qq}) · ${role}`,
+        value: g.group_qq,
+        props: { disabled },
+      };
+    }),
 );
 
 const qrDialog = reactive({
@@ -824,7 +847,7 @@ function applyWebSession(session) {
   if (typeof session?.logged_in !== "boolean") return;
   Object.assign(localWebSession, session);
   if (!session.logged_in) {
-    webGroups.value = [];
+    if (!session.cached_group_count) webGroups.value = [];
     selectedWebGroupQqs.value = [];
   }
   if (promptForLogin) {
@@ -839,7 +862,12 @@ async function refreshWebSession(verify = false) {
     const res = verify
       ? await apiGet("page/web/session", { verify: "1" }).catch(() => apiGet("page/web/session"))
       : await apiGet("page/web/session");
-    if (request === webSessionRequest) applyWebSession(res.web_session);
+    if (request === webSessionRequest) {
+      const previous = localWebSession.sync;
+      applyWebSession(res.web_session);
+      if (res.web_session?.logged_in && (res.web_session.cached_group_count !== webGroups.value.length ||
+        res.web_session.sync?.finished_at !== previous?.finished_at)) await load();
+    }
   } catch {
     // Retry the status read on the next poll or action.
   }
@@ -904,9 +932,11 @@ async function pollQrOnce(attempt, sessionId) {
     if (res.status === "success") {
       closeQrDialog();
       webSessionRequest += 1;
+      localWebSession.sync = {};
       applyWebSession(res.session);
       emit("toast", "网页扫码登录成功", "success");
-      await fetchWebGroups();
+      if (res.auto_sync) await refreshWebSession();
+      else await fetchWebGroups();
     } else if (res.status === "waiting" || res.status === "scanned") {
       scheduleQrPoll(attempt, sessionId);
     }
@@ -972,18 +1002,21 @@ async function syncWebGroupList(groupQqs) {
       group_qqs: groupQqs,
       auto_match: true,
     });
-    const okList = (res.results || []).filter((r) => r.ok);
+    const results = res.results || [];
+    const okList = results.filter((r) => r.ok);
+    const skipped = results.filter((r) => r.skipped).length;
+    const failures = results.filter((r) => !r.ok && !r.skipped);
     const totalSaved = okList.reduce((acc, r) => acc + (r.saved || 0), 0);
     const profileCount = okList.filter((r) => r.web_profile_source).length;
     const profileTip = profileCount ? `，网页群资料 ${profileCount} 个` : "";
     const matchedTip = res.auto_matched
       ? `，自动匹配 ${res.auto_matched} 条候选映射`
       : "";
-    emit(
-      "toast",
-      `同步完成：${okList.length} 个群，共缓存 ${totalSaved} 名成员${profileTip}${matchedTip}`,
-      "success",
-    );
+    const notes = [];
+    if (okList.length) notes.push(`已同步 ${okList.length} 个群，共缓存 ${totalSaved} 名成员${profileTip}${matchedTip}`);
+    if (skipped) notes.push(`无管理权限，跳过 ${skipped} 个群`);
+    if (failures.length) notes.push(`${failures.length} 个群同步失败，${failures[0].error}`);
+    emit("toast", notes.join(" · "), failures.length ? "error" : skipped ? "warning" : "success");
     await load();
   } catch (error) {
     emit("toast", error?.message || "同步网页成员失败", "error");

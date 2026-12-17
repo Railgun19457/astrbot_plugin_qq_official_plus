@@ -208,6 +208,9 @@ async function loadState() {
   loadError.value = "";
   try {
     pluginState.value = await apiGet("page/state");
+    if (initialLoading.value && pluginState.value?.web_session?.auth_expired) {
+      tab.value = "groups";
+    }
     if (!botOptions.value.some((item) => item.value === selectedAppid.value)) {
       selectedAppid.value =
         pluginState.value?.default_appid || botOptions.value[0]?.value || "";

@@ -57,6 +57,13 @@ class WebQunError(RuntimeError):
     """Base exception for qun.qq.com web operations."""
 
 
+class WebQunMemberPermissionError(WebQunError):
+    """The web account cannot read this group's roster."""
+
+    def __init__(self):
+        super().__init__("扫码账号无权获取该群的成员名单，请使用群主或管理员账号。")
+
+
 class WebQunAuthExpiredError(WebQunError):
     """Raised when the stored qun.qq.com session is missing or expired."""
 
@@ -137,6 +144,52 @@ class WebQunManager:
         self._bkn: int = 0
         self._login_at: int = 0
         self._cached_groups: list[dict[str, Any]] = []
+        self._member_denied: set[str] = set()
+
+        self._catalog_file = (
+            self.session_file.with_name("web_groups.json")
+            if self.session_file
+            else None
+        )
+        self._catalog_owner = ""
+        if self._catalog_file and self._catalog_file.is_file():
+            try:
+                catalog = json.loads(self._catalog_file.read_text(encoding="utf-8"))
+                groups = catalog["groups"]
+                if isinstance(groups, list) and all(
+                    isinstance(g, dict) and g.get("group_qq") for g in groups
+                ):
+                    self._catalog_owner = catalog["owner"]
+                    self._set_group_list(groups)
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.warning("无法读取网页群列表缓存")
+
+    def _set_group_list(self, groups: list[dict[str, Any]]) -> None:
+        # A fresh catalog also lets newly promoted admins retry after ec=7.
+        self._cached_groups = groups
+        self._member_denied = {
+            g["group_qq"] for g in groups if g.get("relation") == "join"
+        }
+
+    def can_fetch_members(self, group_qq: str) -> bool:
+        """Allow an unknown group to be checked once when the catalog is unavailable."""
+        return group_qq not in self._member_denied
+
+    def _save_catalog(self) -> None:
+        if not self._catalog_file:
+            return
+        try:
+            tmp = self._catalog_file.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {"owner": self._catalog_owner, "groups": self._cached_groups},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(self._catalog_file)
+        except OSError as exc:
+            logger.warning("无法保存网页群列表缓存: %s", exc)
 
     def _save_session_file(self) -> None:
         if (
@@ -215,6 +268,10 @@ class WebQunManager:
             self._auth_expired = False
             self._last_auth_check = float("-inf")
             self._account_uin = account_uin
+            if self._catalog_owner != account_uin:
+                self._set_group_list([])
+                self._catalog_owner = account_uin
+                self._save_catalog()
             self._account_nick = str(data.get("account_nick") or "").strip()
             self._skey = skey
             self._p_skey = p_skey
@@ -289,7 +346,10 @@ class WebQunManager:
             self._p_skey = ""
             self._bkn = 0
             self._login_at = 0
-            self._cached_groups = []
+            if not self._auth_expired:
+                self._set_group_list([])
+                self._catalog_owner = ""
+                self._save_catalog()
             self._clear_session_file()
         if old_http is not None and not old_http.closed:
             await old_http.close()
@@ -455,9 +515,9 @@ class WebQunManager:
         nick = args[5] if len(args) > 5 else ""
 
         if code == "66":
-            return {"status": "waiting", "message": msg or "等待手机 QQ 扫码"}
+            return {"status": "waiting", "message": "请使用手机 QQ 扫描二维码"}
         if code == "67":
-            return {"status": "scanned", "message": msg or "已扫码，请在手机端确认登录"}
+            return {"status": "scanned", "message": "已扫码，请在手机 QQ 上确认登录"}
         if code in {"65", "68"}:
             async with self._lock:
                 removed = self._pending.pop(session_id, None)
@@ -465,7 +525,9 @@ class WebQunManager:
                 await removed.http.close()
             return {
                 "status": "expired",
-                "message": msg or "二维码已失效或被取消，请重新生成。",
+                "message": "二维码已过期，请刷新后重新扫码"
+                if code == "65"
+                else "已取消登录，请刷新二维码后重试",
             }
         if code != "0":
             return {"status": "error", "message": msg or f"登录状态异常 (code={code})"}
@@ -539,7 +601,10 @@ class WebQunManager:
             self._p_skey = p_skey
             self._bkn = bkn
             self._login_at = int(time.time())
-            self._cached_groups = []
+            if self._catalog_owner != account_uin:
+                self._set_group_list([])
+                self._catalog_owner = account_uin
+                self._save_catalog()
             self._save_session_file()
         if not pending.http.closed:
             await pending.http.close()
@@ -641,6 +706,9 @@ class WebQunManager:
             raise WebQunAuthExpiredError(
                 "QQ 群管理登录态已过期或无效 (ec=4, no login)，请重新扫码。"
             )
+        if url == QUN_MEMBERS_URL and ec in (7, "7"):
+            self._member_denied.add(form["gc"])
+            raise WebQunMemberPermissionError()
         err_msg = str(last_data.get("em") or last_data.get("msg") or f"ec={ec}")
         raise WebQunError(f"qun.qq.com 返回错误: {err_msg} (ec={ec})")
 
@@ -673,7 +741,11 @@ class WebQunManager:
                         "relation": relation,
                     }
                 )
-        self._cached_groups = groups
+        if not any(isinstance(data.get(k), list) for k in ("create", "manage", "join")):
+            raise WebQunError("网页群列表响应异常，保留旧缓存")
+        self._set_group_list(groups)
+        self._catalog_owner = self._account_uin
+        self._save_catalog()
         return groups
 
     def get_cached_group_list(self) -> list[dict[str, Any]]:
@@ -682,7 +754,10 @@ class WebQunManager:
         Returns:
             Cached list of web group dicts.
         """
-        return list(self._cached_groups)
+        return [
+            {**g, "can_sync_members": self.can_fetch_members(g["group_qq"])}
+            for g in self._cached_groups
+        ]
 
     async def fetch_group_members(
         self, group_qq: str, *, page_size: int = 20
@@ -699,6 +774,8 @@ class WebQunManager:
         clean_gc = str(group_qq or "").strip()
         if not clean_gc.isdigit():
             raise WebQunError("群号必须为纯数字。")
+        if not self.can_fetch_members(clean_gc):
+            raise WebQunMemberPermissionError()
         step = max(10, min(40, int(page_size)))
         st = 0
         total_count: int | None = None
@@ -730,7 +807,9 @@ class WebQunManager:
                     max_count = None
 
             raw_mems = data.get("mems")
-            if not isinstance(raw_mems, list) or not raw_mems:
+            if not isinstance(raw_mems, list):
+                raise WebQunError("群成员列表响应异常，保留旧快照")
+            if not raw_mems:
                 break
 
             for mem in raw_mems:
@@ -754,6 +833,12 @@ class WebQunManager:
             if len(raw_mems) < step:
                 break
 
+        if (
+            not dedup
+            or (total_count is not None and len(dedup) < total_count)
+            or (pages == 300 and total_count is None)
+        ):
+            raise WebQunError("群成员分页数据不完整，保留旧快照")
         members = list(dedup.values())
         return {
             "group_qq": clean_gc,
@@ -783,6 +868,8 @@ class WebQunManager:
         clean_key = str(keyword or "").strip()
         if not clean_gc.isdigit():
             raise WebQunError("群号必须为纯数字。")
+        if not self.can_fetch_members(clean_gc):
+            raise WebQunMemberPermissionError()
         if not clean_key:
             raise WebQunError("检索关键字不能为空。")
 
@@ -858,7 +945,7 @@ class WebQunManager:
         data = await self._post_qun_form(QUN_FRIEND_LIST_URL, {})
         result_map = data.get("result")
         if not isinstance(result_map, dict):
-            return []
+            raise WebQunError("好友列表响应异常，保留旧快照")
         friends: list[dict[str, Any]] = []
         seen: set[str] = set()
         for category_obj in result_map.values():

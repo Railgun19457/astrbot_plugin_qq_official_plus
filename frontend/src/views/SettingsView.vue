@@ -426,6 +426,28 @@
         <div v-else class="cfg-stack">
           <section class="panel-card">
             <div class="card-head">
+              <h2 class="section-title">自动同步与登录失效提醒</h2>
+              <p class="section-subtitle">登录后同步好友和群列表，仅更新扫码账号创建或管理的群成员名单。登录失效后继续使用本地快照。</p>
+            </div>
+            <div class="cfg-grid">
+              <div class="cfg-field">
+                <span class="cfg-field__label">全量同步间隔（小时）</span>
+                <v-text-field v-model.number="draft.web_login.full_sync_hours" type="number" min="0" max="168" variant="outlined" density="comfortable" hide-details />
+                <p class="cfg-field__desc">设为 0 关闭自动全量同步。群较多时建议延长间隔。</p>
+              </div>
+              <div class="cfg-field">
+                <v-switch v-model="draft.web_login.refresh_on_member_change" label="成员变化时刷新已配对群" color="primary" hide-details />
+                <p class="cfg-field__desc">收到群成员加入或退出事件后，合并刷新有管理权限的群。Webhook 需在 QQ 开放平台订阅群成员事件，WebSocket 首次启用后请重启适配器。</p>
+              </div>
+              <div class="cfg-field">
+                <span class="cfg-field__label">管理会话</span>
+                <v-combobox v-model="draft.web_login.admin_sessions" :items="knownSessions.filter(s => s.kind === 'umo')" item-title="title" item-value="value" :return-object="false" placeholder="选择会话或输入完整 UMO 后回车" multiple chips closable-chips variant="outlined" density="comfortable" hide-details />
+                <p class="cfg-field__desc">确认失效后发送提醒。留空不发送，建议选择支持主动消息的管理员私聊。</p>
+              </div>
+            </div>
+          </section>
+          <section class="panel-card">
+            <div class="card-head">
               <div class="eyebrow-label">Network & QR</div>
               <h2 class="section-title">网页扫码与请求超时</h2>
               <p class="section-subtitle">
@@ -523,6 +545,9 @@ function createDefaultDraft() {
     web_login: {
       request_timeout_sec: 15,
       qr_poll_timeout_sec: 180,
+      full_sync_hours: 12,
+      refresh_on_member_change: true,
+      admin_sessions: [],
     },
   };
 }

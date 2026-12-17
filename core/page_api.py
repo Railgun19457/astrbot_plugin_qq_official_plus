@@ -7,6 +7,7 @@ from contextlib import suppress
 from typing import Any
 
 from astrbot.api.web import error_response, json_response, request
+from astrbot.core.platform.message_session import MessageSession
 
 from ..service_protocol import QQ_OFFICIAL_API_VERSION
 from .avatar import official_avatar_url
@@ -17,6 +18,7 @@ from .web_qun import (
     QUN_GROUP_BRIEF_URL,
     WebQunAuthExpiredError,
     WebQunError,
+    WebQunMemberPermissionError,
 )
 
 PLUGIN_NAME = "astrbot_plugin_qq_official_plus"
@@ -524,7 +526,20 @@ class QQOfficialPlusPageAPI:
         raw = body.get("settings") if isinstance(body.get("settings"), dict) else body
         if not isinstance(raw, dict):
             return error_response("配置内容必须为 JSON 对象", status_code=400)
+        web = raw.get("web_login")
+        if isinstance(web, dict):
+            try:
+                for target in web.get("admin_sessions", []):
+                    session = MessageSession.from_str(str(target).strip())
+                    if not session.platform_id or not session.session_id:
+                        raise ValueError
+            except (ValueError, TypeError):
+                return error_response(
+                    "管理会话需填写完整 UMO，例如 bot:FriendMessage:12345。",
+                    status_code=400,
+                )
         updated = self.plugin.update_settings(raw)
+        await self.plugin.bind_membership_events()
         return json_response({"settings": settings_to_dict(updated)})
 
     async def page_bot_overview(self):
@@ -1118,9 +1133,13 @@ class QQOfficialPlusPageAPI:
         if not session_id:
             return error_response("缺少 session_id", status_code=400)
         result = await self.plugin.web_qun.poll_qr_session(session_id)
+        if result.get("status") == "success":
+            await self.plugin.web_sync.start()
+            result["auto_sync"] = bool(self.plugin.settings.full_sync_hours)
         return json_response(result)
 
     async def page_web_logout(self):
+        await self.plugin.web_sync.stop()
         await self.plugin.web_qun.logout()
         return json_response({"web_session": self.plugin.web_qun.get_session_status()})
 
@@ -1129,6 +1148,7 @@ class QQOfficialPlusPageAPI:
         if verify:
             await self.plugin.web_qun.verify_session()
         session = self.plugin.web_qun.get_session_status()
+        session["sync"] = dict(self.plugin.web_sync.progress)
         data = {"web_session": session}
         if verify and not session["logged_in"]:
             return error_response(
@@ -1152,7 +1172,7 @@ class QQOfficialPlusPageAPI:
                 }
             )
         try:
-            groups = await self.plugin.web_qun.fetch_group_list()
+            await self.plugin.web_qun.fetch_group_list()
             auto_paired = 0
             auto_matched = 0
             if self.plugin.settings.auto_pair_groups_on_sync:
@@ -1170,7 +1190,7 @@ class QQOfficialPlusPageAPI:
                                 )
             return json_response(
                 {
-                    "groups": groups,
+                    "groups": self.plugin.web_qun.get_cached_group_list(),
                     "auto_paired": auto_paired,
                     "auto_matched": auto_matched,
                     "web_session": self.plugin.web_qun.get_session_status(),
@@ -1205,14 +1225,8 @@ class QQOfficialPlusPageAPI:
         total_auto_matched = 0
         for gc in group_qqs[:30]:
             try:
-                fetched = await self.plugin.web_qun.fetch_group_members(gc)
-                saved = await self.plugin.store.replace_web_group_members(
-                    gc, fetched["members"]
-                )
-                profile_source = await self.plugin.sync_web_group_profile(
-                    gc,
-                    member_count=fetched.get("count"),
-                    max_member_count=fetched.get("max_count"),
+                fetched, saved, profile_source = await self.plugin.web_sync.sync_group(
+                    gc
                 )
                 matched_cnt = 0
                 if appid and self.plugin.settings.auto_pair_groups_on_sync:
@@ -1244,6 +1258,16 @@ class QQOfficialPlusPageAPI:
                         "auth_expired": True,
                         "web_session": self.plugin.web_qun.get_session_status(),
                     },
+                )
+            except WebQunMemberPermissionError as exc:
+                results.append(
+                    {
+                        "group_qq": gc,
+                        "ok": False,
+                        "skipped": True,
+                        "code": "admin_required",
+                        "error": str(exc),
+                    }
                 )
             except WebQunError as exc:
                 results.append(

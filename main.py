@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -21,13 +23,14 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.platform import MessageType
 from astrbot.api.provider import ProviderRequest
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star
 from astrbot.core.star.star_tools import StarTools
 
 from .core.avatar import AvatarMatcher
 from .core.bots import OFFICIAL_ADAPTER_NAMES, OfficialBotResolver
 from .core.llm_injector import inject_verified_qq_into_llm_request
 from .core.matcher import match_group_members, match_groups_automatically
+from .core.membership import MembershipEvents
 from .core.models import (
     GroupMappingRecord,
     OfficialAPIResult,
@@ -41,6 +44,7 @@ from .core.page_api import PLUGIN_NAME, QQOfficialPlusPageAPI
 from .core.service import QQOfficialServiceImpl
 from .core.storage import MappingStore
 from .core.web_qun import WebQunError, WebQunManager
+from .core.web_sync import WebSync
 from .service_protocol import QQOfficialService
 
 USER_INFO_CACHE_TTL_SEC = 3600
@@ -56,16 +60,16 @@ def _read_plugin_version() -> str:
                 return line.partition(":")[2].strip()
     except OSError:
         pass
-    return "0.3.1"
+    return "0.4.0"
 
 
-@register(
-    PLUGIN_NAME,
-    "Railgun19457",
-    "QQ 官方机器人 v2 接口封装、身份映射（OpenID ↔ QQ 号）与可视化管理台",
-    _read_plugin_version(),
-    "https://github.com/Railgun19457/astrbot_plugin_qq_official_plus",
-)
+@dataclass
+class _ObservationBatch:
+    refresh_group: bool = False
+    new_group: bool = False
+    openids: set[str] = field(default_factory=set)
+
+
 class QQOfficialPlusPlugin(Star):
     """QQ Official Bot enhancement and identity mapping plugin."""
 
@@ -91,6 +95,11 @@ class QQOfficialPlusPlugin(Star):
         self._auto_pair_checked_at: dict[str, float] = {}
         self._web_members_synced_at: dict[str, float] = {}
         self._web_friends_synced_at: float = 0.0
+        self._pending: OrderedDict[tuple[str, str], _ObservationBatch] = OrderedDict()
+        self._observer_task: asyncio.Task[None] | None = None
+        self._stopping = False
+        self.web_sync = WebSync(self)
+        self.membership = MembershipEvents(self.resolver, self.web_sync.schedule_group)
         self.page_api = QQOfficialPlusPageAPI(self)
         self.page_api.register()
 
@@ -163,6 +172,10 @@ class QQOfficialPlusPlugin(Star):
                 QQOfficialServiceImpl(self.resolver, self.store, self.official_client),
             )
         )
+        if self.resolver.iter_live_adapters():
+            await self.bind_membership_events()
+        if restored_web:
+            await self.web_sync.start()
         logger.info(
             "astrbot_plugin_qq_official_plus initialized (db=%s, discovered_bots=%d, web_session_restored=%s)",
             self.store.db_path,
@@ -170,8 +183,23 @@ class QQOfficialPlusPlugin(Star):
             restored_web,
         )
 
+    @filter.on_platform_loaded()
+    async def bind_membership_events(self) -> None:
+        if not self._stopping and self.settings.refresh_on_member_change:
+            self.membership.start()
+        else:
+            await self.membership.stop()
+
     async def terminate(self) -> None:
         """Release HTTP sessions and SQLite connection on plugin unload."""
+        self._stopping = True
+        self._pending.clear()
+        if self._observer_task is not None:
+            self._observer_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._observer_task
+        await self.membership.stop()
+        await self.web_sync.stop()
         await self.avatar_matcher.close()
         await self.web_qun.close()
         await self.store.close()
@@ -204,7 +232,6 @@ class QQOfficialPlusPlugin(Star):
             last = self._user_info_checked_at.get(cache_key)
             if last is not None and (now - last) < USER_INFO_CACHE_TTL_SEC:
                 return {"ok": True, "skipped": True, "message": "cached"}
-        self._user_info_checked_at[cache_key] = now
 
         res = await self.official_client.get_user_info(appid, clean_oid)
         if not res.ok or not isinstance(res.data, dict):
@@ -222,6 +249,7 @@ class QQOfficialPlusPlugin(Star):
             await self.store.update_observed_user_profile(
                 appid, clean_oid, username=username, avatar=avatar
             )
+        self._user_info_checked_at[cache_key] = time.monotonic()
         return {
             "ok": True,
             "skipped": False,
@@ -257,7 +285,6 @@ class QQOfficialPlusPlugin(Star):
             last = self._group_info_checked_at.get(cache_key)
             if last is not None and (now - last) < USER_INFO_CACHE_TTL_SEC:
                 return None, None, None
-        self._group_info_checked_at[cache_key] = now
         return await self.sync_official_group_metadata(appid, clean_gid)
 
     async def sync_official_group_metadata(
@@ -335,6 +362,8 @@ class QQOfficialPlusPlugin(Star):
             group_tags=group_tags,
             bot_joined_at=bot_joined_at,
         )
+        if all(r.ok and isinstance(r.data, dict) for r in (info_res, state_res)):
+            self._group_info_checked_at[appid, group_openid] = time.monotonic()
         return updated, info_res, state_res
 
     async def build_group_auto_match_preview(
@@ -414,6 +443,8 @@ class QQOfficialPlusPlugin(Star):
             for wg in web_groups:
                 gc = str(wg.get("group_qq") or "").strip()
                 if not gc or not gc.isdigit() or gc in web_members_by_group:
+                    continue
+                if not self.web_qun.can_fetch_members(gc):
                     continue
                 wg_name = str(wg.get("group_name") or "").strip().lower()
                 if wg_name and any(
@@ -538,7 +569,9 @@ class QQOfficialPlusPlugin(Star):
         if not clean_gc.isdigit():
             return []
         cached = await self.store.list_web_group_members(clean_gc)
-        if cached and not force_refresh:
+        if (cached and not force_refresh) or not self.web_qun.can_fetch_members(
+            clean_gc
+        ):
             return cached
         if not self.web_qun.get_session_status()["logged_in"]:
             return cached
@@ -547,16 +580,9 @@ class QQOfficialPlusPlugin(Star):
         last = self._web_members_synced_at.get(clean_gc)
         if last is not None and (now - last) < WEB_AUTO_SYNC_COOLDOWN_SEC:
             return cached
-        self._web_members_synced_at[clean_gc] = now
 
         try:
-            fetched = await self.web_qun.fetch_group_members(clean_gc)
-            await self.store.replace_web_group_members(clean_gc, fetched["members"])
-            await self.sync_web_group_profile(
-                clean_gc,
-                member_count=fetched.get("count"),
-                max_member_count=fetched.get("max_count"),
-            )
+            fetched, _, _ = await self.web_sync.sync_group(clean_gc)
             logger.info(
                 "Auto-fetched web member snapshot for paired group %s (%d members)",
                 clean_gc,
@@ -599,7 +625,6 @@ class QQOfficialPlusPlugin(Star):
             last = self._auto_pair_checked_at.get(appid)
             if last is not None and (now - last) < WEB_AUTO_SYNC_COOLDOWN_SEC:
                 return 0
-        self._auto_pair_checked_at[appid] = now
 
         preview = await self.build_group_auto_match_preview(
             appid, refresh_official=False
@@ -628,6 +653,7 @@ class QQOfficialPlusPlugin(Star):
             if match_members:
                 with suppress(Exception):
                     await self.auto_match_group_observed(appid, g_oid)
+        self._auto_pair_checked_at[appid] = time.monotonic()
         return paired
 
     async def auto_match_group_observed(
@@ -732,7 +758,7 @@ class QQOfficialPlusPlugin(Star):
             refreshed_members = await self.ensure_web_group_members(
                 group_qq, force_refresh=True
             )
-            if len(refreshed_members) != len(web_members):
+            if refreshed_members != web_members:
                 written = await _run_match(refreshed_members)
         return written
 
@@ -790,10 +816,10 @@ class QQOfficialPlusPlugin(Star):
                         and (time.monotonic() - self._web_friends_synced_at)
                         >= WEB_AUTO_SYNC_COOLDOWN_SEC
                     ):
-                        self._web_friends_synced_at = time.monotonic()
                         with suppress(WebQunError):
                             fetched_friends = await self.web_qun.fetch_friend_list()
                             await self.store.replace_web_friends(fetched_friends)
+                            self._web_friends_synced_at = time.monotonic()
                             friends = await self.store.list_web_friends()
                     merged: dict[str, dict[str, Any]] = {}
                     for mem in await self.store.list_all_web_group_members():
@@ -884,7 +910,12 @@ class QQOfficialPlusPlugin(Star):
         group_openid = str(event.get_group_id() or "").strip() if is_group else ""
 
         try:
-            if is_group and group_openid and self.settings.record_groups_from_events:
+            refresh_group = bool(
+                is_group and group_openid and self.settings.record_groups_from_events
+            )
+            is_new_group = False
+            seen_openids: set[str] = set()
+            if refresh_group:
                 existing_group = await self.store.get_group(appid, group_openid)
                 is_new_group = existing_group is None
                 group_obj = getattr(event.message_obj, "group", None)
@@ -899,13 +930,6 @@ class QQOfficialPlusPlugin(Star):
                     else None,
                     touch_seen=True,
                 )
-                if self.settings.auto_fetch_group_info:
-                    await self.refresh_group_official_metadata(appid, group_openid)
-                if self.settings.auto_pair_groups_on_sync:
-                    await self.auto_pair_high_confidence_groups(
-                        appid, force=is_new_group
-                    )
-
             if self.settings.record_members_from_events:
                 observed: list[dict[str, Any]] = []
                 raw_msg = getattr(event.message_obj, "raw_message", None)
@@ -964,26 +988,56 @@ class QQOfficialPlusPlugin(Star):
                         appid, group_openid, observed, source="event"
                     )
                     seen_openids = {item["openid"] for item in observed}
-                    if self.settings.enrich_from_user_info_api:
-                        for oid in seen_openids:
-                            await self.enrich_user_profile(appid, oid)
-                    if self.settings.auto_match_on_message:
-                        pending_openids: set[str] = set()
-                        for oid in seen_openids:
-                            existing = await self.store.get_user_mapping(appid, oid)
-                            if existing is None or existing.status != "confirmed":
-                                pending_openids.add(oid)
-                        if pending_openids:
-                            if is_group and group_openid:
-                                await self.auto_match_group_observed(
-                                    appid, group_openid, only_openids=pending_openids
-                                )
-                            elif self.settings.enable_avatar_matching:
-                                await self.auto_match_unmapped_by_avatar(
-                                    appid, openids=list(pending_openids)
-                                )
+
+            if not self._stopping and (refresh_group or seen_openids):
+                key = (appid, group_openid)
+                batch = self._pending.setdefault(key, _ObservationBatch())
+                batch.refresh_group |= refresh_group
+                batch.new_group |= is_new_group
+                batch.openids.update(seen_openids)
+                if self._observer_task is None or self._observer_task.done():
+                    self._observer_task = asyncio.create_task(
+                        self._process_observations()
+                    )
         except Exception as exc:
             logger.debug("Failed to record QQ Official observation: %s", exc)
+
+    async def _process_observations(self) -> None:
+        """Drain merged batches in arrival order without holding message events."""
+        while self._pending:
+            (appid, group_openid), batch = self._pending.popitem(last=False)
+            try:
+                if batch.refresh_group and self.settings.record_groups_from_events:
+                    if self.settings.auto_fetch_group_info:
+                        await self.refresh_group_official_metadata(appid, group_openid)
+                    if self.settings.auto_pair_groups_on_sync:
+                        await self.auto_pair_high_confidence_groups(
+                            appid, force=batch.new_group
+                        )
+                if not self.settings.record_members_from_events:
+                    continue
+                if self.settings.enrich_from_user_info_api:
+                    for oid in batch.openids:
+                        await self.enrich_user_profile(appid, oid)
+                if not self.settings.auto_match_on_message:
+                    continue
+                pending = set()
+                for oid in batch.openids:
+                    existing = await self.store.get_user_mapping(appid, oid)
+                    if existing is None or existing.status != "confirmed":
+                        pending.add(oid)
+                if not pending:
+                    continue
+                if group_openid:
+                    await self.auto_match_group_observed(
+                        appid, group_openid, only_openids=pending
+                    )
+                elif self.settings.enable_avatar_matching:
+                    await self.auto_match_unmapped_by_avatar(
+                        appid, openids=list(pending)
+                    )
+            except Exception:
+                logger.exception("Failed to process QQ Official observation batch")
 
     @filter.on_llm_request()
     async def on_llm_request(
