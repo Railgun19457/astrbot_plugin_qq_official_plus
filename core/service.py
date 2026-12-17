@@ -356,6 +356,75 @@ class QQOfficialServiceImpl(QQOfficialService):
         )
         return result.to_dict()
 
+    async def get_group_announces(
+        self,
+        target: str,
+        group_openid: str,
+        *,
+        cursor: str = "",
+        limit: int = 10,
+    ) -> OfficialAPIResponse:
+        result = await self._client.get_group_announces(
+            target, group_openid, cursor=cursor, limit=limit
+        )
+        return result.to_dict()
+
+    async def recall_group_message(
+        self, target: str, group_openid: str, message_id: str
+    ) -> OfficialAPIResponse:
+        result = await self._client.recall_group_message(
+            target, group_openid, message_id
+        )
+        return result.to_dict()
+
+    async def recall_c2c_message(
+        self, target: str, user_openid: str, message_id: str
+    ) -> OfficialAPIResponse:
+        result = await self._client.recall_c2c_message(target, user_openid, message_id)
+        return result.to_dict()
+
+    async def send_c2c_stream_message(
+        self, target: str, user_openid: str, payload: dict[str, Any]
+    ) -> OfficialAPIResponse:
+        result = await self._client.send_c2c_stream_message(
+            target, user_openid, payload
+        )
+        return result.to_dict()
+
+    async def generate_url_link(
+        self, target: str, *, callback_data: str = ""
+    ) -> OfficialAPIResponse:
+        result = await self._client.generate_url_link(
+            target, callback_data=callback_data
+        )
+        return result.to_dict()
+
+    async def list_media_images(
+        self, target: str, *, cursor: str = "", limit: int = 20
+    ) -> OfficialAPIResponse:
+        result = await self._client.list_media_images(
+            target, cursor=cursor, limit=limit
+        )
+        return result.to_dict()
+
+    async def prepare_media_image(
+        self, target: str, payload: dict[str, Any]
+    ) -> OfficialAPIResponse:
+        result = await self._client.prepare_media_image(target, payload)
+        return result.to_dict()
+
+    async def complete_media_image(
+        self, target: str, payload: dict[str, Any]
+    ) -> OfficialAPIResponse:
+        result = await self._client.complete_media_image(target, payload)
+        return result.to_dict()
+
+    async def delete_media_image(
+        self, target: str, image_id: str
+    ) -> OfficialAPIResponse:
+        result = await self._client.delete_media_image(target, image_id)
+        return result.to_dict()
+
     async def request(
         self,
         target: str,

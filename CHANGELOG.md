@@ -1,5 +1,12 @@
 # 更新日志
 
+## v0.5.0
+- **恢复非管理群全量成员抓取** 优先使用 `qun.qq.com/cgi-bin/qun_info/get_group_members_new`（基于 `skey` 计算 `bkn`）单次请求拉取全量群成员，普通成员群无需群主或管理员权限即可同步完整成员名单（含昵称、群名片、角色、入群时间、最后发言时间），异常时自动回退分页接口。
+- **网页完整群资料** 群资料同步优先使用 `qun.qq.com/cgi-bin/qun_info/get_group_info_all`，补全群人数上限、群简介、分类、标签与建群时间，失败时降级回退 `admin.qun.qq.com` 群简介接口。
+- **群主身份联动匹配** 持久化官机 `/v2/groups/{group_openid}/info` 返回的 `owner_openid` 与 `union_group_openid`；群自动配对新增群主已确认 QQ 与群主公开头像像素比对信号，配对后自动绑定群主 `owner_openid ↔ 群主 QQ 号`。
+- **官机 API v2 扩展与独立文档** 新增并向 `qq-official-api` 服务暴露 9 个官机 v2 接口：群公告查询（`/v2/groups/{group_openid}/announces`）、Markdown 图片素材管理（`/v2/media-images*`）、加好友分享链接（`/v2/generate_url_link`）、群/单聊消息撤回与单聊流式消息；同步更新类型存根、接口诊断探针，并新增独立接口文档 [docs/official-api-v2.md](docs/official-api-v2.md)。
+- **管理后台** 恢复普通成员群的默认展示与可选同步，更新同步说明与扫码提示。
+
 ## v0.4.0
 #### 由于官方收紧了网页接口的权限，现在扫码登录的账号必须要有 **管理员权限** 了！网页接口已经获取不到非管理群的群成员列表了
 ----

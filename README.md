@@ -5,17 +5,17 @@
 面向 AstrBot 的 QQ 官方机器人（`qq_official` / `qq_official_webhook`）增强插件，提供官机 API v2 全量封装、按 AppID 隔离的 `OpenID ↔ QQ 号` 统一验证与自动匹配体系、纯 HTTPS 网页扫码同步、聊天上下文真实 QQ 注入、跨插件公共 API 与可视化管理后台。
 
 ## 已知限制
-- 需要一个和BOT在同一个群，且有管理员权限的QQ号定期扫码登录([QQ群管网页](https://qun.qq.com/)),来获取用于匹配QQ号和OpenID的信息
+- 需要一个和 BOT 在同一个群的 QQ 号定期扫码登录（[QQ 群管网页](https://qun.qq.com/)），来获取用于匹配 QQ 号和 OpenID 的信息（已支持通过 `qun.qq.com/cgi-bin/qun_info` 拉取普通成员群，不再强制要求群主/管理员权限）
 - 登录凭据有效期只有大约两天，目前暂未发现可以自动续期的方法
   - 插件会缓存获取到的信息，但是如果有新用户在网页登录失效期间进群并发言，由于缺少数据会无法自动匹配QQ号
 
 ## 功能
 
 - **多官机自动发现与隔离**：自动识别 AstrBot 中所有 `qq_official` 与 `qq_official_webhook` 适配器实例，自动从官方 `GET /users/@me` 的 `share_url` 提取 Bot 真实 QQ 号；所有身份映射与群配对按 `AppID` 隔离存储于单一 SQLite 数据库，实例改名或切换 WebSocket / Webhook 不丢数据。
-- **纯 HTTPS 网页扫码与持久化登录态**：后端直接通过 HTTPS 完成 `qun.qq.com` 扫码登录（无需浏览器、NapCat 或 OneBot），抓取群列表、群成员真实 QQ 快照、好友列表及 `admin.qun.qq.com` 群简介；登录态自动持久化至后端数据目录，重启后自动恢复。
+- **纯 HTTPS 网页扫码与持久化登录态**：后端直接通过 HTTPS 完成 `qun.qq.com` 扫码登录（无需浏览器 或 OneBot适配器），抓取群列表、群成员真实 QQ 快照、好友列表及 `admin.qun.qq.com` 群简介；登录态自动持久化至后端数据目录，重启后自动恢复。
 - **多维度统一验证与自动匹配**：
   - **自动群配对**：综合 Bot 在群存在性、Bot 入群时间戳、Bot 管理员状态、群名、群简介/分类/标签、群人数与已确认成员重合度，自动完成 `group_openid ↔ 真实群号` 配对。
-  - **自动成员匹配**：结合 **头像像素相似度（dHash + RGB 缩略图 MAD，零官机接口权限即可比对）**、入群时间、发言时间、群名片、昵称与群角色六维信号，按可配置置信度阈值自动确认高置信映射，且绝不覆盖已确认记录。
+  - **自动成员匹配**：结合 **头像像素相似度（dHash + RGB 缩略图 MAD，零官机接口权限即可比对）**、入群时间、发言时间、群名片、昵称与群角色六维信号，按可配置置信度阈值自动确认高置信映射。
 - **官机 API v2 封装与可视化管理**：复用 AstrBot 适配器鉴权，保留 HTTP 状态码、腾讯业务错误码与 `X-Tps-trace-ID`；内置单聊自定义菜单（`/v2/menu`，支持一级项、折叠子菜单、开关、跳转链接的可视化与 JSON 双模式编辑）与指令面板（`/v2/panels`）管理。
 - **聊天上下文 QQ 号注入**：通过 `@filter.on_llm_request` 将已确认的发送者 QQ 号（及可选群号、被 `@` 成员 QQ 号）以 `<system_reminder>` 注入 `extra_user_content_parts`，不破坏 AstrBot 会话键、权限体系与 Prompt Cache；支持按会话 UMO / 群号配置黑白名单。
 - **插件间公共 API**通过 AstrBot 的 `qq-official-api` 服务提供身份解析与官机 v2 接口。
@@ -24,9 +24,9 @@
 ## 快速开始
 
 1. 安装并启用本插件后，打开 AstrBot WebUI 左侧边栏的 **「QQ 官机增强」**。
-2. 顶部栏会自动列出已发现的 QQ 官机实例，并自动拉取 Bot 昵称、头像与真实 QQ 号。
+2. 顶部栏会自动列出已发现的 QQ 官机实例，并自动拉取 Bot 昵称、头像与 QQ 号。
 3. 切换到 **「群配对与同步」**，点击 **「扫码登录」** 使用手机 QQ 扫码登录 `qun.qq.com`（登录态会自动保存，重启无需重复扫码）。
-4. 登录后默认每 12 小时同步好友、群列表和扫码账号创建或管理的群成员名单。也可点击 **「刷新群列表」**，勾选目标群后点击 **「抓取所选群成员」**。
+4. 登录后默认每 12 小时同步好友、群列表和已加入群的成员名单及完整群资料。也可点击 **「刷新群列表」**，勾选目标群后点击 **「抓取所选群成员」**。
 5. 开启自动配对与自动匹配后，群号配对与成员 `OpenID ↔ QQ 号` 识别会在同步或群内发言时自动完成；也可随时在界面中查看证据明细、手动微调或一键确认。所有运行配置均集中在管理后台的 **「配置」** 标签页中，保存后立即热生效，无需重载插件。
 
 
@@ -46,10 +46,11 @@
 
 | 信号维度 | 官机侧来源 | 网页侧来源 |
 | :--- | :--- | :--- |
-| Bot 存在性 | `/users/@me` 解析的 `robot_uin` / 昵称 | `search_group_members` 成员列表 |
+| Bot 存在性 | `/users/@me` 解析的 `robot_uin` / 昵称 | `qun_info/get_group_members_new` / `search_group_members` 成员列表 |
 | Bot 入群时间 | `/v2/groups/{group_openid}/bot_state` | Bot 在群成员列表中的 `join_time` |
 | Bot 管理员身份 | `/v2/groups/{group_openid}/bot_state` | Bot 在群成员列表中的 `role` |
-| 群基础资料 | `/v2/groups/{group_openid}/info`（群名、人数、简介、分类、标签） | `qun.qq.com` 群列表及成员总数，`admin.qun.qq.com` 群名、群主和简介。 |
+| 群主身份 | `/v2/groups/{group_openid}/info`（`owner_openid`） | 群列表 / 群资料中的群主真实 QQ 号（已确认映射或公开头像比对） |
+| 群基础资料 | `/v2/groups/{group_openid}/info`（群名、人数、简介、分类、标签） | `qun_info/get_group_info_all`（含群名、群主、人数/上限、简介、分类、标签、建群时间），降级回退 `admin.qun.qq.com` 群简介。 |
 | 成员重合度 | 已确认用户映射与观测成员 | 群成员快照 |
 
 ### 成员匹配信号（`user_openid / member_openid ↔ QQ 号`）
@@ -65,11 +66,14 @@
 
 ## 官机 API v2 覆盖范围
 
+完整接口列表、参数、响应信封、错误码与跨插件调用示例详见 [QQ 官机 API v2 支持文档](docs/official-api-v2.md)。
+
 | 分类 | 接口 | 说明 |
 | :--- | :--- | :--- |
-| Bot 与用户 | `GET /users/@me`、`GET /users/@me/guilds`、`GET /v2/users/{user_openid}/info` | `/users/@me` 含 `share_url`（可直接提取 `robot_uin`）；`/v2/users/{user_openid}/info` 仅对与 Bot 为好友的用户有效（非好友返回 `40184001`）。 |
+| Bot 与用户 | `GET /users/@me`、`GET /users/@me/guilds`、`GET /v2/users/{user_openid}/info`、`POST /v2/generate_url_link`、`POST /v2/users/{user_openid}/stream_messages`、`DELETE /v2/users/{user_openid}/messages/{message_id}` | `/users/@me` 含 `share_url`（可直接提取 `robot_uin`）；`/v2/users/{user_openid}/info` 仅对与 Bot 为好友的用户有效（非好友返回 `40184001`）。 |
+| 素材管理 | `GET /v2/media-images`、`POST /v2/media-images/prepare`、`POST /v2/media-images/complete`、`DELETE /v2/media-images/{image_id}/delete` | 上传并管理 Markdown 消息使用的 `qqbot-media://` 图片素材。 |
 | 菜单与面板 | `GET/PUT /v2/menu`、`GET/POST/PUT/DELETE /v2/panels`、`PUT /v2/panels/{panel_id}/target` | 支持 `send_message`、`link`、`menu`（最多 5 个子菜单项）、`switch` 及分场景面板目标管理。 |
-| 群资料与状态 | `GET /v2/groups/{group_openid}/info`、`GET /v2/groups/{group_openid}/bot_state` | 正常可用，返回群名、人数、简介、分类、标签与 Bot 入群时间/管理员状态。 |
+| 群资料与公告 | `GET /v2/groups/{group_openid}/info`、`GET /v2/groups/{group_openid}/bot_state`、`GET /v2/groups/{group_openid}/announces`、`DELETE /v2/groups/{group_openid}/messages/{message_id}` | 正常可用，返回群名、人数、简介、分类、标签、`owner_openid`、`union_group_openid`、群公告列表与 Bot 入群时间/管理员权限状态。 |
 | 群成员与群管 | 群成员列表、成员详情、禁言查询/设置、批量移除、黑名单、入群申请审批、自动审批策略及白名单 | 完整封装并透传错误码与 `trace_id`；其中部分接口（如群成员列表、成员详情、群黑名单）目前在腾讯侧属于内测/需额外权限范围。 |
 
 ## 配置说明
@@ -88,8 +92,8 @@
 | | `auto_confirm_enabled` / `auto_confirm_threshold` | `true` / `0.80` | 启用高置信自动确认及置信度阈值（`50% ~ 100%`）。 |
 | | `join_time_tolerance_seconds` / `speak_time_tolerance_seconds` | `5` / `15` | 入群时间与发言时间匹配容差（秒）。 |
 | **扫码与网络** | `request_timeout_sec` / `qr_poll_timeout_sec` | `15` / `180` | HTTP 请求超时与网页扫码二维码有效期（秒）。 |
-| | `full_sync_hours` | `12` | 定时同步好友、群列表和有管理权限的群成员名单。设为 `0` 关闭自动全量同步。 |
-| | `refresh_on_member_change` | `true` | 收到官机群成员加入或退出事件后，刷新有管理权限的已配对群。 |
+| | `full_sync_hours` | `12` | 定时同步好友、群列表和已加入群的成员名单及群资料。设为 `0` 关闭自动全量同步。 |
+| | `refresh_on_member_change` | `true` | 收到官机群成员加入或退出事件后，刷新已配对群的成员名单。 |
 | | `admin_sessions` | `[]` | 网页登录失效时接收提醒的 AstrBot 会话列表。留空不发送。 |
 
 ## 插件间公共 API
@@ -124,8 +128,9 @@ dependencies:
 | :--- | :--- |
 | 实例路由 | `list_official_bots()`、`resolve_appid(target)` |
 | 身份与群号映射 | `resolve_qq`、`resolve_openid`、`batch_resolve_qq`、`resolve_group_qq`、`resolve_group_openid`、`get_mapping`、`upsert_mapping` |
-| Bot 与用户 | `get_bot_info`、`get_bot_guilds`、`get_user_info` |
-| 群管理与审批 | `get_group_info`、`get_group_bot_state`、`get_group_members`、`get_group_member`、`get_group_mute_setting`、`set_group_member_mute`、`batch_remove_group_members`、`get_group_blacklist`、`modify_group_blacklist`、`get_join_requests`、`approve_join_request`、`list/create/update/delete/execute_join_strategy`、`modify_join_strategy_whitelist` |
+| Bot、用户与单聊 | `get_bot_info`、`get_bot_guilds`、`get_user_info`、`generate_url_link`、`recall_c2c_message`、`send_c2c_stream_message` |
+| 素材管理 | `list_media_images`、`prepare_media_image`、`complete_media_image`、`delete_media_image` |
+| 群管理、公告与审批 | `get_group_info`、`get_group_bot_state`、`get_group_announces`、`recall_group_message`、`get_group_members`、`get_group_member`、`get_group_mute_setting`、`set_group_member_mute`、`batch_remove_group_members`、`get_group_blacklist`、`modify_group_blacklist`、`get_join_requests`、`approve_join_request`、`list/create/update/delete/execute_join_strategy`、`modify_join_strategy_whitelist` |
 | 菜单与面板 | `get_menu`、`put_menu`、`list_panels`、`create_panel`、`get_panel`、`update_panel`、`delete_panel`、`update_panel_targets` |
 | 原始透传 | `request(target, method, path, params=..., json_body=...)` |
 

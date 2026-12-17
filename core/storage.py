@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS group_mappings (
     group_class_text TEXT NOT NULL DEFAULT '',
     group_tags TEXT NOT NULL DEFAULT '[]',
     bot_joined_at INTEGER,
+    owner_openid TEXT NOT NULL DEFAULT '',
+    union_group_openid TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'event',
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0,
@@ -173,6 +175,14 @@ class MappingStore:
             if "bot_joined_at" not in grp_cols:
                 await conn.execute(
                     "ALTER TABLE group_mappings ADD COLUMN bot_joined_at INTEGER"
+                )
+            if "owner_openid" not in grp_cols:
+                await conn.execute(
+                    "ALTER TABLE group_mappings ADD COLUMN owner_openid TEXT NOT NULL DEFAULT ''"
+                )
+            if "union_group_openid" not in grp_cols:
+                await conn.execute(
+                    "ALTER TABLE group_mappings ADD COLUMN union_group_openid TEXT NOT NULL DEFAULT ''"
                 )
             await conn.commit()
             self._conn = conn
@@ -349,6 +359,8 @@ class MappingStore:
         group_class_text: str | None = None,
         group_tags: Sequence[str] | None = None,
         bot_joined_at: int | None = None,
+        owner_openid: str | None = None,
+        union_group_openid: str | None = None,
         source: str | None = None,
         touch_seen: bool = False,
     ) -> GroupMappingRecord:
@@ -415,6 +427,16 @@ class MappingStore:
                 if bot_joined_at is not None
                 else (existing.bot_joined_at if existing else None)
             )
+            next_owner_openid = (
+                owner_openid.strip()
+                if owner_openid is not None and owner_openid.strip()
+                else (existing.owner_openid if existing else "")
+            )
+            next_union_group_openid = (
+                union_group_openid.strip()
+                if union_group_openid is not None and union_group_openid.strip()
+                else (existing.union_group_openid if existing else "")
+            )
             next_source = (
                 source
                 if source is not None
@@ -430,8 +452,9 @@ class MappingStore:
                 INSERT INTO group_mappings
                     (appid, group_openid, group_qq, group_name, member_count,
                      bot_is_admin, group_finger_memo, group_class_text, group_tags,
-                     bot_joined_at, source, last_seen_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     bot_joined_at, owner_openid, union_group_openid,
+                     source, last_seen_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(appid, group_openid) DO UPDATE SET
                     group_qq = excluded.group_qq,
                     group_name = excluded.group_name,
@@ -441,6 +464,8 @@ class MappingStore:
                     group_class_text = excluded.group_class_text,
                     group_tags = excluded.group_tags,
                     bot_joined_at = excluded.bot_joined_at,
+                    owner_openid = excluded.owner_openid,
+                    union_group_openid = excluded.union_group_openid,
                     source = excluded.source,
                     last_seen_at = excluded.last_seen_at,
                     updated_at = excluded.updated_at
@@ -456,6 +481,8 @@ class MappingStore:
                     next_class,
                     tags_json,
                     next_bot_joined,
+                    next_owner_openid,
+                    next_union_group_openid,
                     next_source,
                     next_seen,
                     now,
@@ -473,6 +500,8 @@ class MappingStore:
                 group_class_text=next_class,
                 group_tags=next_tags,
                 bot_joined_at=next_bot_joined,
+                owner_openid=next_owner_openid,
+                union_group_openid=next_union_group_openid,
                 source=next_source,
                 last_seen_at=next_seen,
                 updated_at=now,
@@ -613,6 +642,10 @@ class MappingStore:
             else "",
             group_tags=tags,
             bot_joined_at=row["bot_joined_at"] if "bot_joined_at" in row_keys else None,
+            owner_openid=row["owner_openid"] if "owner_openid" in row_keys else "",
+            union_group_openid=row["union_group_openid"]
+            if "union_group_openid" in row_keys
+            else "",
             source=row["source"],
             last_seen_at=row["last_seen_at"],
             updated_at=row["updated_at"],

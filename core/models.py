@@ -173,6 +173,8 @@ class GroupMappingRecord:
     group_class_text: str = ""
     group_tags: list[str] = field(default_factory=list)
     bot_joined_at: int | None = None
+    owner_openid: str = ""
+    union_group_openid: str = ""
     source: str = "event"
     last_seen_at: int = 0
     updated_at: int = 0
@@ -194,6 +196,8 @@ class GroupMappingRecord:
             "group_class_text": self.group_class_text,
             "group_tags": list(self.group_tags),
             "bot_joined_at": self.bot_joined_at,
+            "owner_openid": self.owner_openid,
+            "union_group_openid": self.union_group_openid,
             "source": self.source,
             "last_seen_at": self.last_seen_at,
             "updated_at": self.updated_at,

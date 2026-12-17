@@ -427,7 +427,7 @@
           <section class="panel-card">
             <div class="card-head">
               <h2 class="section-title">自动同步与登录失效提醒</h2>
-              <p class="section-subtitle">登录后同步好友和群列表，仅更新扫码账号创建或管理的群成员名单。登录失效后继续使用本地快照。</p>
+              <p class="section-subtitle">登录后同步好友、群列表、完整群资料和已加入群的成员名单（优先通过 qun_info 单次拉取全量，支持普通成员群）。登录失效后继续使用本地快照。</p>
             </div>
             <div class="cfg-grid">
               <div class="cfg-field">
@@ -437,7 +437,7 @@
               </div>
               <div class="cfg-field">
                 <v-switch v-model="draft.web_login.refresh_on_member_change" label="成员变化时刷新已配对群" color="primary" hide-details />
-                <p class="cfg-field__desc">收到群成员加入或退出事件后，合并刷新有管理权限的群。Webhook 需在 QQ 开放平台订阅群成员事件，WebSocket 首次启用后请重启适配器。</p>
+                <p class="cfg-field__desc">收到群成员加入或退出事件后，合并刷新已配对群成员名单。Webhook 需在 QQ 开放平台订阅群成员事件，WebSocket 首次启用后请重启适配器。</p>
               </div>
               <div class="cfg-field">
                 <span class="cfg-field__label">管理会话</span>

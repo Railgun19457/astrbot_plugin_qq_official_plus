@@ -7,7 +7,7 @@ from astrbot.api.star import service_contract
 from .core.models import BotInstanceData, OfficialAPIResponse, UserMappingData
 
 QQ_OFFICIAL_SERVICE_ID = "qq-official-api"
-QQ_OFFICIAL_API_VERSION = "2.0.0"
+QQ_OFFICIAL_API_VERSION = "2.1.0"
 
 
 @service_contract(QQ_OFFICIAL_SERVICE_ID)
@@ -586,6 +586,143 @@ class QQOfficialService(Protocol):
             op: Whether to add or remove the supplied targets.
             user_openids: User OpenIDs whose panel targets should change.
             group_openids: Group OpenIDs whose panel targets should change.
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def get_group_announces(
+        self,
+        target: str,
+        group_openid: str,
+        *,
+        cursor: str = "",
+        limit: int = 10,
+    ) -> OfficialAPIResponse:
+        """List group announcements and join notices.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            group_openid: Target group OpenID.
+            cursor: Optional pagination cursor returned by a previous page.
+            limit: Maximum number of announcements per page (1-50).
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def recall_group_message(
+        self, target: str, group_openid: str, message_id: str
+    ) -> OfficialAPIResponse:
+        """Recall a group message.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            group_openid: Target group OpenID.
+            message_id: Message ID to recall.
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def recall_c2c_message(
+        self, target: str, user_openid: str, message_id: str
+    ) -> OfficialAPIResponse:
+        """Recall a C2C private message.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            user_openid: Target user OpenID.
+            message_id: Message ID to recall.
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def send_c2c_stream_message(
+        self, target: str, user_openid: str, payload: dict[str, Any]
+    ) -> OfficialAPIResponse:
+        """Send a streaming C2C message.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            user_openid: Target user OpenID.
+            payload: Streaming message payload in the QQ API v2 format.
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def generate_url_link(
+        self, target: str, *, callback_data: str = ""
+    ) -> OfficialAPIResponse:
+        """Generate a share link for inviting users to add the bot.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            callback_data: Optional custom callback payload (up to 32 chars).
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def list_media_images(
+        self, target: str, *, cursor: str = "", limit: int = 20
+    ) -> OfficialAPIResponse:
+        """List uploaded Markdown media images.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            cursor: Optional pagination cursor.
+            limit: Maximum number of items per page (1-50).
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def prepare_media_image(
+        self, target: str, payload: dict[str, Any]
+    ) -> OfficialAPIResponse:
+        """Request a presigned upload URL for a Markdown media image.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            payload: Upload preparation payload in the QQ API v2 format.
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def complete_media_image(
+        self, target: str, payload: dict[str, Any]
+    ) -> OfficialAPIResponse:
+        """Finalize a Markdown media image upload.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            payload: Completion payload containing the upload_id.
+
+        Returns:
+            Response envelope with the QQ API payload and diagnostic fields.
+        """
+        ...
+
+    async def delete_media_image(
+        self, target: str, image_id: str
+    ) -> OfficialAPIResponse:
+        """Delete an uploaded Markdown media image.
+
+        Args:
+            target: AstrBot platform instance ID or QQ Official Bot AppID.
+            image_id: Media image ID to delete.
 
         Returns:
             Response envelope with the QQ API payload and diagnostic fields.

@@ -16,6 +16,8 @@ from .models import PluginSettings, settings_to_dict
 from .official_client import parse_rfc3339_to_unix
 from .web_qun import (
     QUN_GROUP_BRIEF_URL,
+    QUN_INFO_GROUP_ALL_URL,
+    QUN_INFO_MEMBERS_NEW_URL,
     WebQunAuthExpiredError,
     WebQunError,
     WebQunMemberPermissionError,
@@ -73,6 +75,22 @@ READONLY_DIAGNOSTIC_PROBES: list[dict[str, Any]] = [
         "needs_group": True,
     },
     {
+        "id": "group_announces",
+        "group": "group",
+        "label": "查询群公告列表",
+        "method": "GET",
+        "path": "/v2/groups/{group_openid}/announces",
+        "needs_group": True,
+    },
+    {
+        "id": "media_images",
+        "group": "bot",
+        "label": "查询 Markdown 素材图片列表",
+        "method": "GET",
+        "path": "/v2/media-images",
+        "needs_group": False,
+    },
+    {
         "id": "group_members",
         "group": "group",
         "label": "获取群成员列表",
@@ -122,6 +140,22 @@ READONLY_DIAGNOSTIC_PROBES: list[dict[str, Any]] = [
         "method": "GET",
         "path": "/v2/groups/join_approval_strategy",
         "needs_group": False,
+    },
+    {
+        "id": "web_qun_group_info_all",
+        "group": "web",
+        "label": "网页完整群资料 (qun.qq.com qun_info)",
+        "method": "GET",
+        "path": QUN_INFO_GROUP_ALL_URL,
+        "needs_group": True,
+    },
+    {
+        "id": "web_qun_members_new",
+        "group": "web",
+        "label": "网页全量群成员 (qun.qq.com qun_info)",
+        "method": "GET",
+        "path": QUN_INFO_MEMBERS_NEW_URL,
+        "needs_group": True,
     },
     {
         "id": "web_qun_group_brief",
@@ -1437,6 +1471,12 @@ class QQOfficialPlusPageAPI:
                 res = await self.plugin.official_client.get_group_bot_state(
                     appid, group_openid
                 )
+            elif pid == "group_announces":
+                res = await self.plugin.official_client.get_group_announces(
+                    appid, group_openid
+                )
+            elif pid == "media_images":
+                res = await self.plugin.official_client.list_media_images(appid)
             elif pid == "group_members":
                 res = await self.plugin.official_client.get_group_members(
                     appid, group_openid, fetch_all=False
@@ -1477,6 +1517,99 @@ class QQOfficialPlusPageAPI:
                 )
             elif pid == "join_strategies":
                 res = await self.plugin.official_client.list_join_strategies(appid)
+            elif pid == "web_qun_group_info_all":
+                paired_qq = (
+                    await self.plugin.store.resolve_group_qq(appid, group_openid)
+                ) or ""
+                if not paired_qq:
+                    results.append(
+                        {
+                            "id": pid,
+                            "label": probe["label"],
+                            "path": probe["path"],
+                            "skipped": True,
+                            "reason": "目标群尚未配对真实 QQ 群号，无法查询网页群资料。",
+                        }
+                    )
+                    continue
+                await self.plugin.web_qun.verify_session()
+                info_all = await self.plugin.web_qun.fetch_group_info_all(paired_qq)
+                results.append(
+                    {
+                        "id": pid,
+                        "label": probe["label"],
+                        "path": probe["path"],
+                        "skipped": False,
+                        "ok": bool(info_all.get("ok")),
+                        "code": str(info_all.get("code") or "error"),
+                        "message": str(info_all.get("message") or ""),
+                        "http_status": info_all.get("http_status"),
+                        "qq_code": info_all.get("raw_ec"),
+                        "trace_id": None,
+                        "data": info_all.get("profile") or info_all.get("raw"),
+                    }
+                )
+                continue
+            elif pid == "web_qun_members_new":
+                paired_qq = (
+                    await self.plugin.store.resolve_group_qq(appid, group_openid)
+                ) or ""
+                if not paired_qq:
+                    results.append(
+                        {
+                            "id": pid,
+                            "label": probe["label"],
+                            "path": probe["path"],
+                            "skipped": True,
+                            "reason": "目标群尚未配对真实 QQ 群号，无法查询网页群成员。",
+                        }
+                    )
+                    continue
+                try:
+                    await self.plugin.web_qun.verify_session()
+                    fetched = await self.plugin.web_qun.fetch_group_members(paired_qq)
+                    results.append(
+                        {
+                            "id": pid,
+                            "label": probe["label"],
+                            "path": probe["path"],
+                            "skipped": False,
+                            "ok": True,
+                            "code": "ok",
+                            "message": f"成功拉取 {len(fetched['members'])} 名成员（source={fetched.get('source', 'unknown')}）",
+                            "http_status": 200,
+                            "qq_code": 0,
+                            "trace_id": None,
+                            "data": {
+                                "group_qq": paired_qq,
+                                "count": fetched.get("count"),
+                                "pages": fetched.get("pages"),
+                                "source": fetched.get("source"),
+                                "sample": fetched["members"][:5],
+                            },
+                        }
+                    )
+                except WebQunError as exc:
+                    results.append(
+                        {
+                            "id": pid,
+                            "label": probe["label"],
+                            "path": probe["path"],
+                            "skipped": False,
+                            "ok": False,
+                            "code": (
+                                "not_logged_in"
+                                if isinstance(exc, WebQunAuthExpiredError)
+                                else "web_error"
+                            ),
+                            "message": str(exc),
+                            "http_status": None,
+                            "qq_code": None,
+                            "trace_id": None,
+                            "data": None,
+                        }
+                    )
+                continue
             elif pid == "web_qun_group_brief":
                 paired_qq = (
                     await self.plugin.store.resolve_group_qq(appid, group_openid)

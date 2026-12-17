@@ -6,7 +6,7 @@
         <div>
           <h2 class="section-title">网页登录与群成员同步</h2>
           <div class="section-subtitle">
-            仅同步扫码账号创建或管理的群成员名单。其他群仍可使用已有快照进行匹配。
+            通过纯 HTTPS 扫码登录 qun.qq.com 同步群列表、完整群资料与群成员名单（支持群主、管理员及普通成员群）；登录失效后仍可使用已有快照匹配。
           </div>
         </div>
 
@@ -305,7 +305,7 @@
             />
             <div class="mt-3 font-weight-medium">{{ qrDialog.message }}</div>
             <div class="cell-sub mt-1">
-              请使用目标群的群主或管理员账号扫码。
+              请使用与官机 Bot 在同一群内的 QQ 账号扫码确认（支持群主、管理员及普通成员群）。
             </div>
           </template>
         </v-card-text>
@@ -713,7 +713,7 @@ const webSnapshots = ref([]);
 const webFriendCount = ref(0);
 const webGroups = ref([]);
 const selectedWebGroupQqs = ref([]);
-const onlyManagedWebGroups = ref(true);
+const onlyManagedWebGroups = ref(false);
 const localWebSession = reactive({
   logged_in: false,
   auth_expired: false,
@@ -728,7 +728,7 @@ let promptForLogin = true;
 const sync = computed(() => localWebSession.sync);
 const restrictedGroups = computed(() => new Set(
   webGroups.value
-    .filter((g) => g.can_sync_members === false || g.relation === "join")
+    .filter((g) => g.can_sync_members === false)
     .map((g) => g.group_qq),
 ));
 watch(restrictedGroups, (blocked) => {
@@ -736,10 +736,21 @@ watch(restrictedGroups, (blocked) => {
 });
 const webGroupSelectItems = computed(() =>
   webGroups.value
-    .filter((g) => !onlyManagedWebGroups.value || !restrictedGroups.value.has(g.group_qq))
+    .filter(
+      (g) =>
+        !onlyManagedWebGroups.value ||
+        g.relation === "create" ||
+        g.relation === "manage",
+    )
     .map((g) => {
       const disabled = restrictedGroups.value.has(g.group_qq);
-      const role = disabled ? "无管理权限" : g.relation === "create" ? "群主" : "管理员";
+      const role = disabled
+        ? "无权同步"
+        : g.relation === "create"
+          ? "群主"
+          : g.relation === "manage"
+            ? "管理员"
+            : "成员";
       return {
         title: `${g.group_name || "未命名群"} (${g.group_qq}) · ${role}`,
         value: g.group_qq,

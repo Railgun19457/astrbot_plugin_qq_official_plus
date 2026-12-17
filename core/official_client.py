@@ -275,6 +275,67 @@ class OfficialAPIClient:
         oid = quote(user_openid.strip(), safe="")
         return await self.request(target, "GET", f"/v2/users/{oid}/info")
 
+    async def generate_url_link(
+        self, target: str, *, callback_data: str = ""
+    ) -> OfficialAPIResult:
+        """Generate a bot friend-share URL via ``POST /v2/generate_url_link``."""
+        body: dict[str, Any] = {}
+        clean_cb = str(callback_data or "").strip()
+        if clean_cb:
+            body["callback_data"] = clean_cb
+        return await self.request(
+            target, "POST", "/v2/generate_url_link", json_body=body
+        )
+
+    async def recall_c2c_message(
+        self, target: str, user_openid: str, message_id: str
+    ) -> OfficialAPIResult:
+        """Recall a C2C message via ``DELETE /v2/users/{user_openid}/messages/{message_id}``."""
+        oid = quote(user_openid.strip(), safe="")
+        mid = quote(message_id.strip(), safe="")
+        return await self.request(target, "DELETE", f"/v2/users/{oid}/messages/{mid}")
+
+    async def send_c2c_stream_message(
+        self, target: str, user_openid: str, payload: dict[str, Any]
+    ) -> OfficialAPIResult:
+        """Send a streaming C2C message via ``POST /v2/users/{user_openid}/stream_messages``."""
+        oid = quote(user_openid.strip(), safe="")
+        return await self.request(
+            target, "POST", f"/v2/users/{oid}/stream_messages", json_body=payload
+        )
+
+    # --------------------------------------------------------- Media Images
+
+    async def list_media_images(
+        self, target: str, *, cursor: str = "", limit: int = 20
+    ) -> OfficialAPIResult:
+        """List uploaded Markdown media images via ``GET /v2/media-images``."""
+        params: dict[str, Any] = {"limit": max(1, min(50, int(limit)))}
+        if cursor:
+            params["cursor"] = cursor
+        return await self.request(target, "GET", "/v2/media-images", params=params)
+
+    async def prepare_media_image(
+        self, target: str, payload: dict[str, Any]
+    ) -> OfficialAPIResult:
+        """Request a presigned upload URL via ``POST /v2/media-images/prepare``."""
+        return await self.request(
+            target, "POST", "/v2/media-images/prepare", json_body=payload
+        )
+
+    async def complete_media_image(
+        self, target: str, payload: dict[str, Any]
+    ) -> OfficialAPIResult:
+        """Finalize a media image upload via ``POST /v2/media-images/complete``."""
+        return await self.request(
+            target, "POST", "/v2/media-images/complete", json_body=payload
+        )
+
+    async def delete_media_image(self, target: str, image_id: str) -> OfficialAPIResult:
+        """Delete an uploaded media image via ``DELETE /v2/media-images/{image_id}/delete``."""
+        iid = quote(image_id.strip(), safe="")
+        return await self.request(target, "DELETE", f"/v2/media-images/{iid}/delete")
+
     # ---------------------------------------------------------- Menu & Panel
 
     async def get_menu(self, target: str) -> OfficialAPIResult:
@@ -362,6 +423,31 @@ class OfficialAPIClient:
         """Fetch bot state in a group via ``GET /v2/groups/{group_openid}/bot_state``."""
         gid = quote(group_openid.strip(), safe="")
         return await self.request(target, "GET", f"/v2/groups/{gid}/bot_state")
+
+    async def get_group_announces(
+        self,
+        target: str,
+        group_openid: str,
+        *,
+        cursor: str = "",
+        limit: int = 10,
+    ) -> OfficialAPIResult:
+        """List group announcements via ``GET /v2/groups/{group_openid}/announces``."""
+        gid = quote(group_openid.strip(), safe="")
+        params: dict[str, Any] = {"limit": max(1, min(50, int(limit)))}
+        if cursor:
+            params["cursor"] = cursor
+        return await self.request(
+            target, "GET", f"/v2/groups/{gid}/announces", params=params
+        )
+
+    async def recall_group_message(
+        self, target: str, group_openid: str, message_id: str
+    ) -> OfficialAPIResult:
+        """Recall a group message via ``DELETE /v2/groups/{group_openid}/messages/{message_id}``."""
+        gid = quote(group_openid.strip(), safe="")
+        mid = quote(message_id.strip(), safe="")
+        return await self.request(target, "DELETE", f"/v2/groups/{gid}/messages/{mid}")
 
     async def get_group_members(
         self,

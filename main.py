@@ -26,7 +26,12 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core.star.star_tools import StarTools
 
-from .core.avatar import AvatarMatcher
+from .core.avatar import (
+    AvatarMatcher,
+    compare_fingerprints,
+    official_avatar_url,
+    qq_avatar_url,
+)
 from .core.bots import OFFICIAL_ADAPTER_NAMES, OfficialBotResolver
 from .core.llm_injector import inject_verified_qq_into_llm_request
 from .core.matcher import match_group_members, match_groups_automatically
@@ -60,7 +65,7 @@ def _read_plugin_version() -> str:
                 return line.partition(":")[2].strip()
     except OSError:
         pass
-    return "0.4.0"
+    return "0.5.0"
 
 
 @dataclass
@@ -299,6 +304,8 @@ class QQOfficialPlusPlugin(Star):
         group_finger_memo: str | None = None
         group_class_text: str | None = None
         group_tags: list[str] | None = None
+        owner_openid: str | None = None
+        union_group_openid: str | None = None
         if info_res.ok and isinstance(info_res.data, dict):
             raw_name = str(info_res.data.get("group_name") or "").strip()
             if raw_name:
@@ -325,6 +332,12 @@ class QQOfficialPlusPlugin(Star):
                     for t in info_res.data["group_tags"]
                     if str(t).strip()
                 ]
+            raw_owner_oid = str(info_res.data.get("owner_openid") or "").strip()
+            if raw_owner_oid:
+                owner_openid = raw_owner_oid
+            raw_union_gid = str(info_res.data.get("union_group_openid") or "").strip()
+            if raw_union_gid:
+                union_group_openid = raw_union_gid
 
         bot_is_admin: bool | None = None
         bot_joined_at: int | None = None
@@ -361,7 +374,17 @@ class QQOfficialPlusPlugin(Star):
             group_class_text=group_class_text,
             group_tags=group_tags,
             bot_joined_at=bot_joined_at,
+            owner_openid=owner_openid,
+            union_group_openid=union_group_openid,
         )
+        if owner_openid and self.settings.record_members_from_events:
+            with suppress(Exception):
+                await self.store.upsert_observed_members(
+                    appid,
+                    group_openid,
+                    [{"openid": owner_openid, "member_role": "owner"}],
+                    source="group_info",
+                )
         if all(r.ok and isinstance(r.data, dict) for r in (info_res, state_res)):
             self._group_info_checked_at[appid, group_openid] = time.monotonic()
         return updated, info_res, state_res
@@ -399,6 +422,7 @@ class QQOfficialPlusPlugin(Star):
                     or not grp.group_name
                     or grp.member_count is None
                     or grp.bot_joined_at is None
+                    or not grp.owner_openid
                 )
                 if need_meta:
                     with suppress(Exception):
@@ -503,6 +527,60 @@ class QQOfficialPlusPlugin(Star):
             for rec in confirmed_records
             if rec.status == "confirmed" and rec.qq
         }
+
+        owner_avatar_signals: dict[str, dict[str, dict[str, Any]]] = {}
+        if self.settings.enable_avatar_matching and groups:
+            owner_oids = list(
+                dict.fromkeys(
+                    g.owner_openid
+                    for g in groups
+                    if g.owner_openid and g.owner_openid not in confirmed_qq_by_openid
+                )
+            )
+            owner_qqs: list[str] = []
+            seen_oqq: set[str] = set()
+            for wg in web_groups:
+                oq = str(wg.get("owner") or "").strip()
+                if oq.isdigit() and oq not in seen_oqq:
+                    seen_oqq.add(oq)
+                    owner_qqs.append(oq)
+            for prof in web_profiles.values():
+                oq = str(prof.get("owner_qq") or "").strip()
+                if oq.isdigit() and oq not in seen_oqq:
+                    seen_oqq.add(oq)
+                    owner_qqs.append(oq)
+            if owner_oids and owner_qqs:
+                obs_fps = await self.avatar_matcher.fetch_fingerprints(
+                    [
+                        (
+                            f"official:{appid}:{oid}",
+                            official_avatar_url(appid, oid, 100),
+                        )
+                        for oid in owner_oids
+                    ],
+                    appid=appid,
+                    max_fetch=40,
+                )
+                qq_fps = await self.avatar_matcher.fetch_fingerprints(
+                    [(f"qq:{oq}", qq_avatar_url(oq, 100)) for oq in owner_qqs],
+                    appid=appid,
+                    max_fetch=60,
+                )
+                for oid in owner_oids:
+                    ofp = obs_fps.get(f"official:{appid}:{oid}")
+                    if ofp is None or ofp.is_default:
+                        continue
+                    per_oid: dict[str, dict[str, Any]] = {}
+                    for oq in owner_qqs:
+                        qfp = qq_fps.get(f"qq:{oq}")
+                        if qfp is None or qfp.is_default:
+                            continue
+                        cmp = compare_fingerprints(ofp, qfp)
+                        if cmp["matched"] or cmp["mismatched"]:
+                            per_oid[oq] = cmp
+                    if per_oid:
+                        owner_avatar_signals[oid] = per_oid
+
         return match_groups_automatically(
             groups,
             web_groups,
@@ -513,6 +591,7 @@ class QQOfficialPlusPlugin(Star):
             observed_by_group=observed_by_group,
             confirmed_qq_by_openid=confirmed_qq_by_openid,
             bot_probe_by_group=bot_probe_by_group,
+            owner_avatar_signals=owner_avatar_signals,
         )
 
     async def sync_web_group_profile(
@@ -534,6 +613,26 @@ class QQOfficialPlusPlugin(Star):
             member_count=member_count,
             max_member_count=max_member_count,
         )
+
+        details_all = await self.web_qun.fetch_group_info_all(group_qq)
+        if details_all["ok"]:
+            profile = details_all["profile"]
+            await self.store.upsert_web_group_profile(
+                group_qq,
+                group_name=profile.get("group_name") or None,
+                owner_qq=profile.get("owner_qq") or None,
+                member_count=profile.get("member_count")
+                if profile.get("member_count") is not None
+                else member_count,
+                max_member_count=profile.get("max_member_count")
+                if profile.get("max_member_count") is not None
+                else max_member_count,
+                intro=profile.get("intro"),
+                class_text=profile.get("class_text") or None,
+                tags=profile.get("tags") or None,
+                create_time=profile.get("create_time"),
+            )
+            return "qun_info_group_all"
 
         details = await self.web_qun.fetch_group_info_brief(group_qq)
         if not details["ok"]:
@@ -682,7 +781,8 @@ class QQOfficialPlusPlugin(Star):
         Returns:
             Number of mappings written or updated.
         """
-        group_qq = await self.store.resolve_group_qq(appid, group_openid)
+        group_record = await self.store.get_group(appid, group_openid)
+        group_qq = group_record.group_qq if group_record else ""
         if not group_qq:
             return 0
         observed = await self.store.list_observed_members(appid, group_openid)
@@ -690,17 +790,69 @@ class QQOfficialPlusPlugin(Star):
             observed = [
                 row for row in observed if str(row.get("openid") or "") in only_openids
             ]
-        if not observed:
-            return 0
 
         had_snapshot_before = bool(await self.store.list_web_group_members(group_qq))
         web_members = await self.ensure_web_group_members(group_qq)
-        if not web_members:
-            return 0
-
-        existing = await self.store.export_user_mappings(appid)
         bot = await self.store.get_bot(appid)
         exclude_uins = {bot.bot_qq} if bot and bot.bot_qq else None
+
+        owner_written = 0
+        owner_openid = group_record.owner_openid if group_record else ""
+        if owner_openid and (only_openids is None or owner_openid in only_openids):
+            owner_qq = ""
+            owner_nick = ""
+            owner_card = ""
+            for mem in web_members:
+                if int(mem.get("role", 2)) == 0:
+                    owner_qq = str(mem.get("uin") or "").strip()
+                    owner_nick = str(mem.get("nick") or "")
+                    owner_card = str(mem.get("card") or "")
+                    break
+            if not owner_qq:
+                profiles = await self.store.list_web_group_profiles()
+                owner_qq = str(
+                    (profiles.get(group_qq) or {}).get("owner_qq") or ""
+                ).strip()
+            if not owner_qq:
+                cached_wg = next(
+                    (
+                        item
+                        for item in self.web_qun.get_cached_group_list()
+                        if item.get("group_qq") == group_qq
+                    ),
+                    None,
+                )
+                if cached_wg:
+                    owner_qq = str(cached_wg.get("owner") or "").strip()
+            if owner_qq.isdigit() and (
+                not exclude_uins or owner_qq not in exclude_uins
+            ):
+                owner_status = (
+                    "confirmed"
+                    if (
+                        self.settings.auto_confirm_enabled
+                        and 0.98 >= self.settings.auto_confirm_threshold
+                    )
+                    else "candidate"
+                )
+                _, changed = await self.store.upsert_user_mapping(
+                    appid,
+                    owner_openid,
+                    owner_qq,
+                    status=owner_status,
+                    source="group_owner_verified",
+                    confidence=0.98,
+                    nickname=owner_nick,
+                    group_card=owner_card,
+                    overwrite_confirmed=False,
+                )
+                if changed:
+                    owner_written = 1
+
+        if not observed or not web_members:
+            return owner_written
+
+        existing = await self.store.export_user_mappings(appid)
         enable_av = (
             self.settings.enable_avatar_matching if use_avatar is None else use_avatar
         )
@@ -760,7 +912,7 @@ class QQOfficialPlusPlugin(Star):
             )
             if refreshed_members != web_members:
                 written = await _run_match(refreshed_members)
-        return written
+        return written + owner_written
 
     async def auto_match_unmapped_by_avatar(
         self,

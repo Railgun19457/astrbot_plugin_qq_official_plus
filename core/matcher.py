@@ -557,6 +557,7 @@ def match_groups_automatically(
     observed_by_group: dict[str, list[dict[str, Any]]] | None = None,
     confirmed_qq_by_openid: dict[str, str] | None = None,
     bot_probe_by_group: dict[str, dict[str, Any]] | None = None,
+    owner_avatar_signals: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Verify and suggest ``group_openid <-> group_qq`` pairings using unified checks.
 
@@ -591,6 +592,7 @@ def match_groups_automatically(
     obs_map = observed_by_group or {}
     confirmed_map = confirmed_qq_by_openid or {}
     probe_map = bot_probe_by_group or {}
+    owner_av_map = owner_avatar_signals or {}
     clean_bot_qq = str(bot_qq or "").strip()
     norm_bot_name = _norm(bot_name)
 
@@ -803,7 +805,72 @@ def match_groups_automatically(
                         }
                     )
 
-            # 4. Exact group name match.
+            # 4. Group owner verification (confirmed owner_openid or owner avatar match).
+            web_owner_qq = str(
+                wg.get("owner") or w_profile.get("owner_qq") or ""
+            ).strip()
+            if not web_owner_qq and w_members:
+                for mem in w_members:
+                    if int(mem.get("role", 2)) == 0:
+                        web_owner_qq = str(mem.get("uin") or "").strip()
+                        break
+            if og.owner_openid and web_owner_qq:
+                confirmed_owner_qq = confirmed_map.get(og.owner_openid, "")
+                if confirmed_owner_qq:
+                    if confirmed_owner_qq == web_owner_qq:
+                        score += 55
+                        reasons.append(f"群主 QQ 一致 ({web_owner_qq})")
+                        checks.append(
+                            {
+                                "key": "group_owner",
+                                "label": "群主 QQ 一致",
+                                "status": "pass",
+                                "weight": 55,
+                                "detail": web_owner_qq,
+                            }
+                        )
+                    else:
+                        score -= 25
+                        reasons.append("群主已确认 QQ 不一致")
+                        checks.append(
+                            {
+                                "key": "group_owner",
+                                "label": "群主 QQ 不一致",
+                                "status": "fail",
+                                "weight": -25,
+                                "detail": f"{confirmed_owner_qq} vs {web_owner_qq}",
+                            }
+                        )
+                else:
+                    owner_sig = owner_av_map.get(og.owner_openid, {}).get(web_owner_qq)
+                    if isinstance(owner_sig, dict) and owner_sig.get("matched"):
+                        score += 45
+                        reasons.append(
+                            f"群主头像一致 ({web_owner_qq}, MAD={owner_sig.get('mad')})"
+                        )
+                        checks.append(
+                            {
+                                "key": "group_owner_avatar",
+                                "label": "群主头像一致",
+                                "status": "pass",
+                                "weight": 45,
+                                "detail": f"{web_owner_qq} (MAD={owner_sig.get('mad')})",
+                            }
+                        )
+                    elif isinstance(owner_sig, dict) and owner_sig.get("mismatched"):
+                        score -= 15
+                        reasons.append("群主头像不一致")
+                        checks.append(
+                            {
+                                "key": "group_owner_avatar",
+                                "label": "群主头像不一致",
+                                "status": "fail",
+                                "weight": -15,
+                                "detail": f"MAD={owner_sig.get('mad')}",
+                            }
+                        )
+
+            # 5. Exact group name match.
             wg_name = _norm(wg.get("group_name") or w_profile.get("group_name"))
             if og_name and wg_name and og_name == wg_name:
                 score += 35

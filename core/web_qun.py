@@ -30,6 +30,9 @@ QUN_LOGIN_TARGET_URL = "https://qun.qq.com/"
 QUN_REFERER = "https://qun.qq.com/"
 QUN_GROUP_LIST_URL = "https://qun.qq.com/cgi-bin/qun_mgr/get_group_list"
 QUN_MEMBERS_URL = "https://qun.qq.com/cgi-bin/qun_mgr/search_group_members"
+QUN_INFO_MEMBERS_NEW_URL = "https://qun.qq.com/cgi-bin/qun_info/get_group_members_new"
+QUN_INFO_GROUP_ALL_URL = "https://qun.qq.com/cgi-bin/qun_info/get_group_info_all"
+QUN_MYINFO_URL = "https://qun.qq.com/cgi-bin/qunwelcome/myinfo"
 QUN_FRIEND_LIST_URL = "https://qun.qq.com/cgi-bin/qun_mgr/get_friend_list"
 QUN_ADMIN_ORIGIN = "https://admin.qun.qq.com"
 QUN_GROUP_BRIEF_URL = f"{QUN_ADMIN_ORIGIN}/cgi-bin/qun_admin/get_group_brief"
@@ -165,11 +168,16 @@ class WebQunManager:
                 logger.warning("无法读取网页群列表缓存")
 
     def _set_group_list(self, groups: list[dict[str, Any]]) -> None:
-        # A fresh catalog also lets newly promoted admins retry after ec=7.
+        # qun_info/get_group_members_new supports joined groups without admin rights;
+        # clear prior denials whenever the catalog refreshes.
         self._cached_groups = groups
-        self._member_denied = {
-            g["group_qq"] for g in groups if g.get("relation") == "join"
-        }
+        self._member_denied = set()
+
+    def _is_join_only_group(self, group_qq: str) -> bool:
+        return any(
+            g.get("group_qq") == group_qq and g.get("relation") == "join"
+            for g in self._cached_groups
+        )
 
     def can_fetch_members(self, group_qq: str) -> bool:
         """Allow an unknown group to be checked once when the catalog is unavailable."""
@@ -707,10 +715,130 @@ class WebQunManager:
                 "QQ 群管理登录态已过期或无效 (ec=4, no login)，请重新扫码。"
             )
         if url == QUN_MEMBERS_URL and ec in (7, "7"):
-            self._member_denied.add(form["gc"])
             raise WebQunMemberPermissionError()
         err_msg = str(last_data.get("em") or last_data.get("msg") or f"ec={ec}")
         raise WebQunError(f"qun.qq.com 返回错误: {err_msg} (ec={ec})")
+
+    async def _get_qun_info_json(
+        self, url: str, params: dict[str, str]
+    ) -> dict[str, Any]:
+        """Call a ``qun.qq.com/cgi-bin/qun_info/*`` GET endpoint using ``skey``-based ``bkn``."""
+        http = self._auth_http
+        if http is None or http.closed:
+            raise WebQunAuthExpiredError("尚未扫码登录 QQ 群管理网页，或登录态已失效。")
+        if not self._skey:
+            raise WebQunError("当前扫码会话缺少 skey，无法调用 qun_info 接口。")
+
+        query_params = {**params, "bkn": str(calc_bkn(self._skey))}
+        try:
+            async with http.get(
+                url,
+                params=query_params,
+                headers={
+                    "User-Agent": API_USER_AGENT,
+                    "Cookie": self._build_auth_cookie_header(),
+                    "Referer": QUN_REFERER,
+                },
+                allow_redirects=False,
+            ) as resp:
+                if resp.status != 200:
+                    raise WebQunError(
+                        f"qun.qq.com qun_info returned HTTP {resp.status}"
+                    )
+                data = await resp.json(content_type=None)
+        except WebQunError:
+            raise
+        except Exception as exc:
+            raise WebQunError(f"请求 qun.qq.com qun_info 失败: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise WebQunError("qun.qq.com qun_info 返回了非 JSON 对象响应。")
+        if http is not self._auth_http:
+            raise WebQunError("QQ 群管理会话已变更，请重试。")
+
+        ec = data.get("ec")
+        if ec in (0, "0", None):
+            self._last_auth_check = time.monotonic()
+            return data
+        err_msg = str(data.get("em") or data.get("msg") or f"ec={ec}")
+        if ec in (4, "4"):
+            if "no login" in err_msg.lower():
+                await self._clear_auth_session(expired_http=http)
+                raise WebQunAuthExpiredError(
+                    "QQ 群管理登录态已过期或无效 (ec=4, no login)，请重新扫码。"
+                )
+            raise WebQunError(f"qun_info 鉴权未通过: {err_msg} (ec={ec})")
+        if ec in (7, "7"):
+            raise WebQunMemberPermissionError()
+        raise WebQunError(f"qun_info 返回错误: {err_msg} (ec={ec})")
+
+    async def _fetch_group_members_qun_info(self, clean_gc: str) -> dict[str, Any]:
+        """Fetch full group roster in a single GET via ``qun_info/get_group_members_new``."""
+        data = await self._get_qun_info_json(QUN_INFO_MEMBERS_NEW_URL, {"gc": clean_gc})
+        raw_mems = data.get("mems")
+        if not isinstance(raw_mems, list) or not raw_mems:
+            raise WebQunError("qun_info 群成员列表响应异常，保留旧快照")
+
+        total_count: int | None = None
+        if data.get("gMemNum") is not None:
+            try:
+                total_count = int(data["gMemNum"])
+            except (TypeError, ValueError):
+                total_count = None
+
+        owner_uin = str(data.get("owner") or "").strip()
+        raw_adm = data.get("adm")
+        admin_uins = (
+            {str(u).strip() for u in raw_adm if str(u).strip()}
+            if isinstance(raw_adm, list)
+            else set()
+        )
+        cards = data.get("cards") if isinstance(data.get("cards"), dict) else {}
+        joins = data.get("join") if isinstance(data.get("join"), dict) else {}
+        times = data.get("times") if isinstance(data.get("times"), dict) else {}
+
+        dedup: dict[str, dict[str, Any]] = {}
+        for mem in raw_mems:
+            if not isinstance(mem, dict):
+                continue
+            uin = str(mem.get("u") or "").strip()
+            if not uin:
+                continue
+            if uin == owner_uin:
+                role = 0
+            elif uin in admin_uins:
+                role = 1
+            else:
+                role = 2
+            try:
+                join_ts = int(joins.get(uin, 0) or 0)
+            except (TypeError, ValueError):
+                join_ts = 0
+            try:
+                speak_ts = int(times.get(uin, 0) or 0)
+            except (TypeError, ValueError):
+                speak_ts = 0
+            dedup[uin] = {
+                "uin": uin,
+                "nick": _unescape_text(mem.get("n")),
+                "card": _unescape_text(cards.get(uin, "")),
+                "role": role,
+                "join_time": join_ts,
+                "last_speak_time": speak_ts,
+            }
+
+        if not dedup or (total_count is not None and len(dedup) < total_count):
+            raise WebQunError("qun_info 群成员数据不完整，保留旧快照")
+
+        members = list(dedup.values())
+        return {
+            "group_qq": clean_gc,
+            "count": total_count if total_count is not None else len(members),
+            "max_count": None,
+            "members": members,
+            "pages": 1,
+            "source": "qun_info_members_new",
+        }
 
     async def fetch_group_list(self) -> list[dict[str, Any]]:
         """Fetch groups created, managed, and joined by the logged-in QQ account.
@@ -762,11 +890,15 @@ class WebQunManager:
     async def fetch_group_members(
         self, group_qq: str, *, page_size: int = 20
     ) -> dict[str, Any]:
-        """Paginate ``search_group_members`` to fetch all members of a numeric QQ group.
+        """Fetch all members of a numeric QQ group.
+
+        Prefers ``qun_info/get_group_members_new`` (single GET, works for both
+        managed and regular joined groups), falling back to paginated
+        ``qun_mgr/search_group_members`` when needed.
 
         Args:
             group_qq: Numeric QQ group number.
-            page_size: Number of items per page (defaults to 20, matching qun.qq.com).
+            page_size: Fallback page size for ``search_group_members`` (default 20).
 
         Returns:
             Dictionary with ``group_qq``, ``count``, ``members``, and ``pages``.
@@ -776,6 +908,21 @@ class WebQunManager:
             raise WebQunError("群号必须为纯数字。")
         if not self.can_fetch_members(clean_gc):
             raise WebQunMemberPermissionError()
+
+        primary_err: WebQunError | None = None
+        if self._skey:
+            try:
+                return await self._fetch_group_members_qun_info(clean_gc)
+            except WebQunAuthExpiredError:
+                raise
+            except WebQunError as exc:
+                primary_err = exc
+                logger.debug(
+                    "qun_info/get_group_members_new fallback to search_group_members for group %s: %s",
+                    clean_gc,
+                    exc,
+                )
+
         step = max(10, min(40, int(page_size)))
         st = 0
         total_count: int | None = None
@@ -783,55 +930,63 @@ class WebQunManager:
         dedup: dict[str, dict[str, Any]] = {}
         pages = 0
 
-        while pages < 300:
-            pages += 1
-            end = st + step - 1
-            data = await self._post_qun_form(
-                QUN_MEMBERS_URL,
-                {
-                    "gc": clean_gc,
-                    "st": str(st),
-                    "end": str(end),
-                    "sort": "0",
-                },
-            )
-            if total_count is None and data.get("count") is not None:
-                try:
-                    total_count = int(data["count"])
-                except (TypeError, ValueError):
-                    total_count = None
-            if max_count is None and data.get("max_count") is not None:
-                try:
-                    max_count = int(data["max_count"])
-                except (TypeError, ValueError):
-                    max_count = None
+        try:
+            while pages < 300:
+                pages += 1
+                end = st + step - 1
+                data = await self._post_qun_form(
+                    QUN_MEMBERS_URL,
+                    {
+                        "gc": clean_gc,
+                        "st": str(st),
+                        "end": str(end),
+                        "sort": "0",
+                    },
+                )
+                if total_count is None and data.get("count") is not None:
+                    try:
+                        total_count = int(data["count"])
+                    except (TypeError, ValueError):
+                        total_count = None
+                if max_count is None and data.get("max_count") is not None:
+                    try:
+                        max_count = int(data["max_count"])
+                    except (TypeError, ValueError):
+                        max_count = None
 
-            raw_mems = data.get("mems")
-            if not isinstance(raw_mems, list):
-                raise WebQunError("群成员列表响应异常，保留旧快照")
-            if not raw_mems:
-                break
+                raw_mems = data.get("mems")
+                if not isinstance(raw_mems, list):
+                    raise WebQunError("群成员列表响应异常，保留旧快照")
+                if not raw_mems:
+                    break
 
-            for mem in raw_mems:
-                if not isinstance(mem, dict):
-                    continue
-                uin = str(mem.get("uin") or "").strip()
-                if not uin:
-                    continue
-                dedup[uin] = {
-                    "uin": uin,
-                    "nick": _unescape_text(mem.get("nick")),
-                    "card": _unescape_text(mem.get("card")),
-                    "role": int(mem.get("role", 2) or 2),
-                    "join_time": int(mem.get("join_time", 0) or 0),
-                    "last_speak_time": int(mem.get("last_speak_time", 0) or 0),
-                }
+                for mem in raw_mems:
+                    if not isinstance(mem, dict):
+                        continue
+                    uin = str(mem.get("uin") or "").strip()
+                    if not uin:
+                        continue
+                    dedup[uin] = {
+                        "uin": uin,
+                        "nick": _unescape_text(mem.get("nick")),
+                        "card": _unescape_text(mem.get("card")),
+                        "role": int(mem.get("role", 2) or 2),
+                        "join_time": int(mem.get("join_time", 0) or 0),
+                        "last_speak_time": int(mem.get("last_speak_time", 0) or 0),
+                    }
 
-            st = end + 1
-            if total_count is not None and st >= total_count:
-                break
-            if len(raw_mems) < step:
-                break
+                st = end + 1
+                if total_count is not None and st >= total_count:
+                    break
+                if len(raw_mems) < step:
+                    break
+        except WebQunMemberPermissionError:
+            self._member_denied.add(clean_gc)
+            raise
+        except WebQunError:
+            if primary_err is not None:
+                raise primary_err from None
+            raise
 
         if (
             not dedup
@@ -846,6 +1001,7 @@ class WebQunManager:
             "max_count": max_count,
             "members": members,
             "pages": pages,
+            "source": "search_group_members",
         }
 
     async def probe_group_for_member(
@@ -873,16 +1029,73 @@ class WebQunManager:
         if not clean_key:
             raise WebQunError("检索关键字不能为空。")
 
-        data = await self._post_qun_form(
-            QUN_MEMBERS_URL,
-            {
-                "gc": clean_gc,
-                "st": "0",
-                "end": "20",
-                "sort": "0",
-                "key": clean_key,
-            },
-        )
+        searched_by_uin = clean_key.isdigit()
+        norm_key = clean_key.lower()
+
+        # For regular joined groups (where search_group_members returns ec=7),
+        # query qun_info/get_group_members_new directly in a single GET request.
+        if self._skey and self._is_join_only_group(clean_gc):
+            fetched = await self._fetch_group_members_qun_info(clean_gc)
+            matched_member = next(
+                (
+                    mem
+                    for mem in fetched["members"]
+                    if (
+                        mem["uin"] == clean_key
+                        if searched_by_uin
+                        else mem["nick"].lower() == norm_key
+                        or mem["card"].lower() == norm_key
+                    )
+                ),
+                None,
+            )
+            return {
+                "group_qq": clean_gc,
+                "count": fetched.get("count"),
+                "max_count": fetched.get("max_count"),
+                "searched_key": clean_key,
+                "searched_by_uin": searched_by_uin,
+                "member": matched_member,
+            }
+
+        try:
+            data = await self._post_qun_form(
+                QUN_MEMBERS_URL,
+                {
+                    "gc": clean_gc,
+                    "st": "0",
+                    "end": "20",
+                    "sort": "0",
+                    "key": clean_key,
+                },
+            )
+        except WebQunMemberPermissionError:
+            if not self._skey:
+                self._member_denied.add(clean_gc)
+                raise
+            fetched = await self._fetch_group_members_qun_info(clean_gc)
+            matched_member = next(
+                (
+                    mem
+                    for mem in fetched["members"]
+                    if (
+                        mem["uin"] == clean_key
+                        if searched_by_uin
+                        else mem["nick"].lower() == norm_key
+                        or mem["card"].lower() == norm_key
+                    )
+                ),
+                None,
+            )
+            return {
+                "group_qq": clean_gc,
+                "count": fetched.get("count"),
+                "max_count": fetched.get("max_count"),
+                "searched_key": clean_key,
+                "searched_by_uin": searched_by_uin,
+                "member": matched_member,
+            }
+
         total_count: int | None = None
         if data.get("count") is not None:
             try:
@@ -896,8 +1109,6 @@ class WebQunManager:
             except (TypeError, ValueError):
                 max_count = None
 
-        searched_by_uin = clean_key.isdigit()
-        norm_key = clean_key.lower()
         matched_member: dict[str, Any] | None = None
         raw_mems = data.get("mems")
         if isinstance(raw_mems, list):
@@ -972,6 +1183,119 @@ class WebQunManager:
                 )
         return friends
 
+    async def fetch_group_info_all(self, group_qq: str) -> dict[str, Any]:
+        """Fetch full group metadata via ``qun.qq.com/cgi-bin/qun_info/get_group_info_all``.
+
+        Works for both managed and regular joined groups using the active
+        ``qun.qq.com`` QR session and ``skey``-derived ``bkn``.
+
+        Args:
+            group_qq: Numeric QQ group number.
+
+        Returns:
+            Result dictionary with ``ok``, ``code``, ``message``, and ``profile``
+            (containing ``group_name``, ``owner_qq``, ``member_count``,
+            ``max_member_count``, ``intro``, ``class_text``, ``tags``, ``create_time``).
+        """
+        clean_gc = str(group_qq or "").strip()
+        if not clean_gc.isdigit():
+            return {
+                "ok": False,
+                "code": "invalid_param",
+                "message": "群号必须为纯数字。",
+            }
+        http = self._auth_http
+        if http is None or http.closed:
+            return {
+                "ok": False,
+                "code": "not_logged_in",
+                "message": "QQ 群管理网页未登录，请先扫码。",
+            }
+        if not self._skey:
+            return {
+                "ok": False,
+                "code": "web_auth_rejected",
+                "message": "当前扫码会话缺少 skey，无法查询群完整资料。",
+            }
+
+        try:
+            payload = await self._get_qun_info_json(
+                QUN_INFO_GROUP_ALL_URL, {"gc": clean_gc}
+            )
+        except WebQunAuthExpiredError as exc:
+            return {
+                "ok": False,
+                "code": "web_auth_rejected",
+                "message": str(exc),
+                "http_status": 200,
+                "raw_ec": 4,
+            }
+        except WebQunError as exc:
+            return {
+                "ok": False,
+                "code": "web_request_failed",
+                "message": str(exc),
+            }
+
+        if str(payload.get("gc") or "").strip() != clean_gc or not payload.get("gName"):
+            return {
+                "ok": False,
+                "code": "web_unexpected_response",
+                "message": "群完整资料接口未返回与所请求群号对应的资料。",
+                "http_status": 200,
+                "raw_ec": payload.get("ec"),
+                "raw": payload,
+            }
+
+        def _opt_int(val: Any) -> int | None:
+            if val is None or val == "":
+                return None
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+
+        raw_intro = payload.get("gIntro")
+        if raw_intro is None or not str(raw_intro).strip():
+            raw_intro = payload.get("gRIntro")
+        intro = (
+            re.sub(r"<br\s*/?>", "\n", _unescape_text(raw_intro), flags=re.IGNORECASE)
+            if raw_intro is not None
+            else None
+        )
+
+        raw_tags = payload.get("tags")
+        tags: list[str] = []
+        if isinstance(raw_tags, list):
+            for item in raw_tags:
+                if isinstance(item, dict):
+                    tag_text = _unescape_text(item.get("tag"))
+                else:
+                    tag_text = _unescape_text(item)
+                if tag_text and tag_text not in tags:
+                    tags.append(tag_text)
+
+        create_ts = _opt_int(payload.get("gCrtTime"))
+        return {
+            "ok": True,
+            "code": "ok",
+            "message": "已从 QQ 网页获取完整群资料。",
+            "http_status": 200,
+            "raw_ec": payload.get("ec"),
+            "raw": payload,
+            "profile": {
+                "group_qq": clean_gc,
+                "group_name": _unescape_text(payload["gName"]),
+                "owner_qq": str(payload.get("gOwner") or "").strip(),
+                "member_count": _opt_int(payload.get("gMemNum")),
+                "max_member_count": _opt_int(payload.get("gMaxMem")),
+                "intro": intro,
+                "class_text": _unescape_text(payload.get("class")),
+                "tags": tags,
+                "create_time": create_ts if create_ts and create_ts > 0 else None,
+            },
+        }
+
     async def fetch_group_info_brief(self, group_qq: str) -> dict[str, Any]:
         """Read group name, owner and introduction from QQ's group share page API."""
         clean_gc = str(group_qq or "").strip()
@@ -1014,7 +1338,7 @@ class WebQunManager:
                     payload = await resp.json(content_type=None)
                 except ValueError:
                     payload = None
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:
             return {
                 "ok": False,
                 "code": "network_error",
